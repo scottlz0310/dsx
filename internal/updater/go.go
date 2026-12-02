@@ -10,10 +10,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/scottlz0310/dsx/internal/config"
 	"github.com/scottlz0310/dsx/internal/selfupdate"
 )
+
+// maxGoLatestConcurrency は Go モジュールの最新バージョン確認を並列実行する際の上限数です。
+const maxGoLatestConcurrency = 4
 
 // goTargetsEmptyMessage は go.targets が未設定の際に Check / Update が返すメッセージです。
 // 単一の定数で管理することで文言の不整合を防ぎます。
@@ -26,6 +30,10 @@ type GoUpdater struct {
 	// targets は更新対象のパッケージパス一覧
 	// 例: ["golang.org/x/tools/gopls@latest", "github.com/golangci/golangci-lint/cmd/golangci-lint@latest"]
 	targets []string
+
+	// disableMajor が true の場合、SIV のメジャーバージョンアップ（/v2, /v3 等）を自動探索しません。
+	// Go のゼロ値でも既定の「メジャーバージョンアップ有効」を保つため反転フラグで保持します。
+	disableMajor bool
 
 	discoverGoBinaries  func(context.Context) (*DiscoverResult, error)
 	latestModuleVersion func(context.Context, string) (string, error)
@@ -40,7 +48,7 @@ func init() {
 }
 
 func (g *GoUpdater) Name() string {
-	return "go"
+	return config.SysManagerGo
 }
 
 func (g *GoUpdater) DisplayName() string {
@@ -52,13 +60,20 @@ func (g *GoUpdater) IsAvailable() bool {
 	return err == nil
 }
 
+func (g *GoUpdater) allowMajor() bool {
+	return !g.disableMajor
+}
+
 func (g *GoUpdater) Configure(cfg config.ManagerConfig) error {
+	// シングルトン再利用時に前回の設定が残らないよう既定値へリセットする
+	g.disableMajor = false
+
 	if cfg == nil {
 		return nil
 	}
 
 	// targets の設定を読み込む
-	if targets, ok := cfg["targets"]; ok {
+	if targets, ok := cfg[config.GoConfigKeyTargets]; ok {
 		switch v := targets.(type) {
 		case []interface{}:
 			g.targets = make([]string, 0, len(v))
@@ -71,6 +86,21 @@ func (g *GoUpdater) Configure(cfg config.ManagerConfig) error {
 		case []string:
 			g.targets = v
 		}
+	}
+
+	// allow_major の設定を読み込む
+	if rawAllowMajor, ok := cfg[config.GoConfigKeyAllowMajor]; ok {
+		allowMajor, ok := rawAllowMajor.(bool)
+		if !ok {
+			return fmt.Errorf(
+				"sys.managers.%s.%s は真偽値（true/false）で指定してください（指定値: %T）",
+				config.SysManagerGo,
+				config.GoConfigKeyAllowMajor,
+				rawAllowMajor,
+			)
+		}
+
+		g.disableMajor = !allowMajor
 	}
 
 	return nil
@@ -192,9 +222,35 @@ type goListModuleJSON struct {
 	Version string `json:"Version"`
 }
 
-type latestModuleResult struct {
-	Version string
-	Err     error
+type resolvedModuleLatest struct {
+	ModulePath string
+	Major      int
+	Version    string
+	Err        error
+}
+
+type goBinaryIndex struct {
+	byPackage    map[string]*GoBinaryInfo
+	byNormalized map[string]*GoBinaryInfo
+}
+
+func (idx *goBinaryIndex) find(packagePath string) (*GoBinaryInfo, bool) {
+	if idx == nil {
+		return nil, false
+	}
+
+	if info, ok := idx.byPackage[packagePath]; ok {
+		return info, true
+	}
+
+	normalized := NormalizeGoPackagePath(packagePath)
+	if normalized == "" {
+		return nil, false
+	}
+
+	info, ok := idx.byNormalized[normalized]
+
+	return info, ok
 }
 
 func (g *GoUpdater) planGoTargets(ctx context.Context, currentVersion string) (*goUpdatePlan, error) {
@@ -213,12 +269,17 @@ func (g *GoUpdater) planGoTargets(ctx context.Context, currentVersion string) (*
 		return nil, err
 	}
 
-	installedByPackage := buildGoBinaryMap(discovered)
-	latestCache := make(map[string]latestModuleResult)
+	installedIndex := buildGoBinaryIndex(discovered)
+
+	latestCache, err := g.prefetchLatestModules(ctx, targets, installedIndex)
+	if err != nil {
+		return nil, err
+	}
+
 	plan := &goUpdatePlan{DiscoveryWarning: discoveryWarning}
 
 	for _, target := range targets {
-		decision, err := g.planGoTarget(ctx, target, installedByPackage, latestCache, currentVersion)
+		decision, err := g.planGoTarget(ctx, target, installedIndex, latestCache, currentVersion)
 		if err != nil {
 			return nil, err
 		}
@@ -229,7 +290,175 @@ func (g *GoUpdater) planGoTargets(ctx context.Context, currentVersion string) (*
 	return plan, nil
 }
 
-func (g *GoUpdater) planGoTarget(ctx context.Context, target parsedGoTarget, installedByPackage map[string]*GoBinaryInfo, latestCache map[string]latestModuleResult, currentVersion string) (*goTargetDecision, error) {
+func (g *GoUpdater) prefetchLatestModules(
+	ctx context.Context,
+	targets []parsedGoTarget,
+	installedIndex *goBinaryIndex,
+) (map[string]resolvedModuleLatest, error) {
+	uniqueModules := collectUniqueGoModules(targets, installedIndex)
+	if len(uniqueModules) == 0 {
+		return make(map[string]resolvedModuleLatest), nil
+	}
+
+	// 1 件のみの場合は goroutine を起動せず同期実行する
+	if len(uniqueModules) == 1 {
+		mod := uniqueModules[0]
+
+		resolved := g.resolveLatestModule(ctx, mod)
+		if isContextError(resolved.Err) {
+			return nil, resolved.Err
+		}
+
+		return map[string]resolvedModuleLatest{mod: resolved}, nil
+	}
+
+	return g.resolveModulesConcurrently(ctx, uniqueModules)
+}
+
+func collectUniqueGoModules(targets []parsedGoTarget, installedIndex *goBinaryIndex) []string {
+	uniqueModules := make([]string, 0, len(targets))
+	seen := make(map[string]struct{}, len(targets))
+
+	for _, target := range targets {
+		if isDSXSelfPackage(target.PackagePath) || !target.CompareLatest {
+			continue
+		}
+
+		info, ok := installedIndex.find(target.PackagePath)
+		if !ok || info.ModulePath == "" || info.InstalledVersion == "" || info.InstalledVersion == selfupdate.DevelVersion {
+			continue
+		}
+
+		if _, exists := seen[info.ModulePath]; exists {
+			continue
+		}
+
+		seen[info.ModulePath] = struct{}{}
+		uniqueModules = append(uniqueModules, info.ModulePath)
+	}
+
+	return uniqueModules
+}
+
+func (g *GoUpdater) resolveModulesConcurrently(ctx context.Context, uniqueModules []string) (map[string]resolvedModuleLatest, error) {
+	results := make(map[string]resolvedModuleLatest, len(uniqueModules))
+	sem := make(chan struct{}, maxGoLatestConcurrency)
+
+	var (
+		mu     sync.Mutex
+		wg     sync.WaitGroup
+		ctxErr error
+	)
+
+	recordCtxErr := func(err error) {
+		mu.Lock()
+		if ctxErr == nil {
+			ctxErr = err
+		}
+		mu.Unlock()
+	}
+
+	for _, mod := range uniqueModules {
+		wg.Add(1)
+
+		go func(modulePath string) {
+			defer wg.Done()
+
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				recordCtxErr(ctx.Err())
+
+				return
+			}
+
+			resolved := g.resolveLatestModule(ctx, modulePath)
+			if isContextError(resolved.Err) {
+				recordCtxErr(resolved.Err)
+
+				return
+			}
+
+			mu.Lock()
+			results[modulePath] = resolved
+			mu.Unlock()
+		}(mod)
+	}
+
+	wg.Wait()
+
+	if ctxErr != nil {
+		return nil, ctxErr
+	}
+
+	return results, nil
+}
+
+func isContextError(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func (g *GoUpdater) resolveLatestModule(ctx context.Context, modulePath string) resolvedModuleLatest {
+	baseModule, currentMajor := splitModuleMajor(modulePath)
+
+	version, err := g.getLatestModuleVersion(ctx, modulePath)
+	if err != nil {
+		return resolvedModuleLatest{
+			ModulePath: modulePath,
+			Major:      currentMajor,
+			Err:        err,
+		}
+	}
+
+	resolved := resolvedModuleLatest{
+		ModulePath: modulePath,
+		Major:      currentMajor,
+		Version:    version,
+	}
+
+	if version == "" || !g.allowMajor() {
+		return resolved
+	}
+
+	// 次のメジャーバージョン（v2, v3, ...）が存在するか順次探索する
+	startMajor := currentMajor + 1
+	if startMajor < 2 {
+		startMajor = 2
+	}
+
+	for step := 0; step < maxMajorVersionProbeSteps; step++ {
+		nextMajor := startMajor + step
+		candidateModule := buildModulePathForMajor(baseModule, nextMajor)
+
+		nextVersion, nextErr := g.getLatestModuleVersion(ctx, candidateModule)
+		if nextErr != nil {
+			if errors.Is(nextErr, context.Canceled) || errors.Is(nextErr, context.DeadlineExceeded) {
+				return resolvedModuleLatest{
+					ModulePath: candidateModule,
+					Major:      nextMajor,
+					Err:        nextErr,
+				}
+			}
+
+			// 存在しないメジャーバージョン等に到達したら探索終了
+			break
+		}
+
+		if !isStableVersionForMajor(nextVersion, nextMajor) {
+			// プレリリース版や空文字の場合は安定版メジャーアップ対象にしない
+			break
+		}
+
+		resolved.ModulePath = candidateModule
+		resolved.Major = nextMajor
+		resolved.Version = nextVersion
+	}
+
+	return resolved
+}
+
+func (g *GoUpdater) planGoTarget(ctx context.Context, target parsedGoTarget, installedIndex *goBinaryIndex, latestCache map[string]resolvedModuleLatest, currentVersion string) (*goTargetDecision, error) {
 	if isDSXSelfPackage(target.PackagePath) {
 		return g.planDSXSelfTarget(ctx, target, currentVersion)
 	}
@@ -238,7 +467,7 @@ func (g *GoUpdater) planGoTarget(ctx context.Context, target parsedGoTarget, ins
 		return newPinnedDecision(target), nil
 	}
 
-	info, ok := installedByPackage[target.PackagePath]
+	info, ok := installedIndex.find(target.PackagePath)
 	if !ok {
 		return newUnknownDecision(target, "対応するバイナリが見つかりません"), nil
 	}
@@ -246,7 +475,7 @@ func (g *GoUpdater) planGoTarget(ctx context.Context, target parsedGoTarget, ins
 	return g.planLatestGoTarget(ctx, target, info, latestCache), nil
 }
 
-func (g *GoUpdater) planLatestGoTarget(ctx context.Context, target parsedGoTarget, info *GoBinaryInfo, latestCache map[string]latestModuleResult) *goTargetDecision {
+func (g *GoUpdater) planLatestGoTarget(ctx context.Context, target parsedGoTarget, info *GoBinaryInfo, latestCache map[string]resolvedModuleLatest) *goTargetDecision {
 	if info.ModulePath == "" {
 		return newUnknownDecision(target, "ModulePath が空です")
 	}
@@ -255,7 +484,12 @@ func (g *GoUpdater) planLatestGoTarget(ctx context.Context, target parsedGoTarge
 		return newUnknownDecision(target, "InstalledVersion が比較不能です")
 	}
 
-	latest := g.cachedLatestModuleVersion(ctx, info.ModulePath, latestCache)
+	latest, ok := latestCache[info.ModulePath]
+	if !ok {
+		latest = g.resolveLatestModule(ctx, info.ModulePath)
+		latestCache[info.ModulePath] = latest
+	}
+
 	if latest.Err != nil {
 		return newUnknownDecision(target, fmt.Sprintf("latest version の取得に失敗しました: %v", latest.Err))
 	}
@@ -264,24 +498,30 @@ func (g *GoUpdater) planLatestGoTarget(ctx context.Context, target parsedGoTarge
 		return newUnknownDecision(target, "latest version が空です")
 	}
 
-	if info.InstalledVersion == latest.Version {
-		return newLatestSkipDecision(target, info, latest.Version)
+	// 実際にインストール対象とするパッケージパスを決定する。
+	// 既定はインストール済みバイナリの PackagePath を使うことで、config.yaml が旧メジャーのままでも
+	// 既に新しいメジャーを手動導入済みのバイナリをダウングレードしない。
+	effectivePkgPath := info.PackagePath
+	if latest.ModulePath != info.ModulePath {
+		if nextPkg, ok := buildPackagePathForMajor(info.ModulePath, info.PackagePath, latest.Major); ok {
+			effectivePkgPath = nextPkg
+		}
 	}
 
-	return newUpdateDecision(target, info, latest.Version)
-}
+	effectiveTarget := target
+	effectiveTarget.PackagePath = effectivePkgPath
+	effectiveTarget.InstallTarget = effectivePkgPath + latestVersionSuffix
 
-func (g *GoUpdater) cachedLatestModuleVersion(ctx context.Context, modulePath string, latestCache map[string]latestModuleResult) latestModuleResult {
-	latest, ok := latestCache[modulePath]
-	if ok {
-		return latest
+	if info.InstalledVersion == latest.Version && info.ModulePath == latest.ModulePath {
+		return newLatestSkipDecision(effectiveTarget, info, latest.Version)
 	}
 
-	version, latestErr := g.getLatestModuleVersion(ctx, modulePath)
-	latest = latestModuleResult{Version: version, Err: latestErr}
-	latestCache[modulePath] = latest
+	decision := newUpdateDecision(effectiveTarget, info, latest.Version)
+	if latest.ModulePath != info.ModulePath {
+		decision.Reason = fmt.Sprintf("メジャーバージョンアップがあります (%s -> %s)", info.ModulePath, latest.ModulePath)
+	}
 
-	return latest
+	return decision
 }
 
 func (g *GoUpdater) discoverInstalledGoBinaries(ctx context.Context) (*DiscoverResult, string, error) {
@@ -302,10 +542,13 @@ func (g *GoUpdater) discoverInstalledGoBinaries(ctx context.Context) (*DiscoverR
 	return &DiscoverResult{}, fmt.Sprintf("Go バイナリの検出に失敗したため、dsx 本体を除く @latest target は判定不能として扱います: %v", err), nil
 }
 
-func buildGoBinaryMap(result *DiscoverResult) map[string]*GoBinaryInfo {
-	installed := make(map[string]*GoBinaryInfo)
+func buildGoBinaryIndex(result *DiscoverResult) *goBinaryIndex {
+	idx := &goBinaryIndex{
+		byPackage:    make(map[string]*GoBinaryInfo),
+		byNormalized: make(map[string]*GoBinaryInfo),
+	}
 	if result == nil {
-		return installed
+		return idx
 	}
 
 	for i := range result.Detected {
@@ -314,10 +557,34 @@ func buildGoBinaryMap(result *DiscoverResult) map[string]*GoBinaryInfo {
 			continue
 		}
 
-		installed[info.PackagePath] = info
+		idx.byPackage[info.PackagePath] = info
+
+		normalized := NormalizeGoPackagePath(info.PackagePath)
+		if normalized == "" {
+			continue
+		}
+
+		existing, exists := idx.byNormalized[normalized]
+		if !exists || isNewerMajorBinary(info, existing) {
+			idx.byNormalized[normalized] = info
+		}
 	}
 
-	return installed
+	return idx
+}
+
+func isNewerMajorBinary(candidate, existing *GoBinaryInfo) bool {
+	candMajor, candOK := extractMajorFromVersion(candidate.InstalledVersion)
+
+	existMajor, existOK := extractMajorFromVersion(existing.InstalledVersion)
+	if candOK && existOK {
+		return candMajor > existMajor
+	}
+
+	_, candModMajor := splitModuleMajor(candidate.ModulePath)
+	_, existModMajor := splitModuleMajor(existing.ModulePath)
+
+	return candModMajor > existModMajor
 }
 
 func parseGoTarget(raw string) (parsedGoTarget, error) {
@@ -348,7 +615,7 @@ func parseGoTarget(raw string) (parsedGoTarget, error) {
 }
 
 func isDSXSelfPackage(packagePath string) bool {
-	return packagePath == selfupdate.GoInstallPackage
+	return NormalizeGoPackagePath(packagePath) == NormalizeGoPackagePath(selfupdate.GoInstallPackage)
 }
 
 func (g *GoUpdater) planDSXSelfTarget(ctx context.Context, target parsedGoTarget, currentVersion string) (*goTargetDecision, error) {
@@ -614,16 +881,24 @@ func planPackages(decisions []*goTargetDecision) []PackageInfo {
 
 // extractToolName はパッケージパスからツール名を抽出します
 // 例: "github.com/golangci/golangci-lint/cmd/golangci-lint@latest" -> "golangci-lint"
+// 例: "github.com/evilmartians/lefthook/v2@latest" -> "lefthook"
 func extractToolName(pkg string) string {
 	// @version を除去
 	if idx := strings.Index(pkg, "@"); idx != -1 {
 		pkg = pkg[:idx]
 	}
 
-	// 最後のパスセグメントを取得
+	// 最後のパスセグメントを取得（SIV の /vN が末尾の場合は 1 つ手前をツール名とする）
 	parts := strings.Split(pkg, "/")
 
-	return parts[len(parts)-1]
+	last := parts[len(parts)-1]
+	if len(parts) >= 2 {
+		if _, ok := parseMajorVersionSegment(last); ok {
+			return parts[len(parts)-2]
+		}
+	}
+
+	return last
 }
 
 // DefaultGoTargets はよく使われるGoツールのデフォルトリストを返します。

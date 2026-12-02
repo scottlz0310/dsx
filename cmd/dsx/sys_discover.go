@@ -162,6 +162,20 @@ func printGoDiscoverResult(result *updater.DiscoverResult) {
 	fmt.Println()
 }
 
+// goTargetReplacement はメジャーバージョン追従による既存 target の置換内容を表します。
+type goTargetReplacement struct {
+	Old string
+	New string
+}
+
+// goTargetsMergeResult は既存 go.targets と検出バイナリのマージ結果です。
+type goTargetsMergeResult struct {
+	Merged       []string
+	Added        []string
+	Replaced     []goTargetReplacement
+	SkippedCount int
+}
+
 // applyGoTargets は DiscoverResult を config.yaml の go.targets に反映します。
 // dryRun が true の場合、書き込みは行わず変更内容をプレビュー表示します。
 func applyGoTargets(result *updater.DiscoverResult, dryRun bool) error {
@@ -171,7 +185,7 @@ func applyGoTargets(result *updater.DiscoverResult, dryRun bool) error {
 	}
 
 	existingTargets := extractGoTargets(cfg)
-	toAdd, skippedCount := mergeGoTargets(existingTargets, result.Detected)
+	merged := mergeGoTargets(existingTargets, result.Detected)
 
 	configPath, err := config.ConfigPath()
 	if err != nil {
@@ -184,11 +198,11 @@ func applyGoTargets(result *updater.DiscoverResult, dryRun bool) error {
 	}
 
 	if dryRun {
-		printGoApplyDryRun(toAdd, skippedCount, configPath, fileExists)
+		printGoApplyDryRun(&merged, configPath, fileExists)
 		return nil
 	}
 
-	return writeGoTargets(cfg, existingTargets, toAdd, skippedCount, configPath, fileExists)
+	return writeGoTargets(cfg, &merged, configPath, fileExists)
 }
 
 // extractGoTargets は設定から go.targets を文字列スライスで取得します。
@@ -197,12 +211,12 @@ func extractGoTargets(cfg *config.Config) []string {
 		return nil
 	}
 
-	goManager, ok := cfg.Sys.Managers["go"]
+	goManager, ok := cfg.Sys.Managers[config.SysManagerGo]
 	if !ok {
 		return nil
 	}
 
-	targets, ok := goManager["targets"]
+	targets, ok := goManager[config.GoConfigKeyTargets]
 	if !ok {
 		return nil
 	}
@@ -225,31 +239,102 @@ func extractGoTargets(cfg *config.Config) []string {
 	return nil
 }
 
-// mergeGoTargets は既存の go.targets と検出バイナリをマージし、追加対象と重複スキップ数を返します。
-// 重複判定はパッケージパス（@ より後のバージョン部分を除いた部分）で行います。
+type goTargetIndex struct {
+	exact      map[string]int
+	normalized map[string]int
+}
+
+func buildGoTargetIndex(existing []string) goTargetIndex {
+	idx := goTargetIndex{
+		exact:      make(map[string]int, len(existing)),
+		normalized: make(map[string]int, len(existing)),
+	}
+
+	for i, e := range existing {
+		pkgPath := packagePathFrom(e)
+		if _, ok := idx.exact[pkgPath]; !ok {
+			idx.exact[pkgPath] = i
+		}
+
+		normPath := updater.NormalizeGoPackagePath(pkgPath)
+		if normPath != "" {
+			if _, ok := idx.normalized[normPath]; !ok {
+				idx.normalized[normPath] = i
+			}
+		}
+	}
+
+	return idx
+}
+
+// mergeGoTargets は既存の go.targets と検出バイナリをマージします。
+// 重複判定は完全一致および SIV メジャーバージョンを除いた正規化パスで行います。
+// 既存エントリが @latest（またはバージョン未指定）でメジャーバージョンだけ異なる場合は新パスへ置換します。
 // 既存エントリの固定バージョンは変更しません。
-func mergeGoTargets(existing []string, detected []updater.GoBinaryInfo) (toAdd []string, skippedCount int) {
-	existingPaths := make(map[string]struct{}, len(existing))
-	for _, e := range existing {
-		existingPaths[packagePathFrom(e)] = struct{}{}
+func mergeGoTargets(existing []string, detected []updater.GoBinaryInfo) goTargetsMergeResult {
+	index := buildGoTargetIndex(existing)
+	res := goTargetsMergeResult{
+		Merged: append([]string(nil), existing...),
 	}
 
-	for _, info := range detected {
-		target := info.UpdateTarget()
-		if target == "" {
-			continue
-		}
+	for i := range detected {
+		mergeOneGoTarget(&res, &index, &detected[i])
+	}
 
-		pkgPath := packagePathFrom(target)
-		if _, ok := existingPaths[pkgPath]; ok {
-			skippedCount++
+	return res
+}
+
+func mergeOneGoTarget(res *goTargetsMergeResult, index *goTargetIndex, info *updater.GoBinaryInfo) {
+	target := info.UpdateTarget()
+	if target == "" {
+		return
+	}
+
+	pkgPath := packagePathFrom(target)
+	if _, ok := index.exact[pkgPath]; ok {
+		res.SkippedCount++
+
+		return
+	}
+
+	normPath := updater.NormalizeGoPackagePath(pkgPath)
+	if idx, ok := index.normalized[normPath]; ok && normPath != "" {
+		oldTarget := res.Merged[idx]
+		if isLatestOrUnversionedGoTarget(oldTarget) {
+			res.Merged[idx] = target
+			res.Replaced = append(res.Replaced, goTargetReplacement{
+				Old: oldTarget,
+				New: target,
+			})
+			index.exact[pkgPath] = idx
 		} else {
-			toAdd = append(toAdd, target)
-			existingPaths[pkgPath] = struct{}{} // detected 側の重複も除外
+			// 固定バージョン指定の既存エントリは保護する
+			res.SkippedCount++
 		}
+
+		return
 	}
 
-	return toAdd, skippedCount
+	idx := len(res.Merged)
+	res.Merged = append(res.Merged, target)
+	res.Added = append(res.Added, target)
+
+	index.exact[pkgPath] = idx
+	if normPath != "" {
+		index.normalized[normPath] = idx
+	}
+}
+
+// isLatestOrUnversionedGoTarget は target が @latest 指定またはバージョン未指定かを返します。
+func isLatestOrUnversionedGoTarget(target string) bool {
+	trimmed := strings.TrimSpace(target)
+
+	idx := strings.LastIndex(trimmed, "@")
+	if idx < 0 {
+		return true
+	}
+
+	return trimmed[idx+1:] == "latest"
 }
 
 // packagePathFrom はターゲット文字列から @ 以降のバージョン部分を除いたパスを返します。
@@ -263,22 +348,27 @@ func packagePathFrom(target string) string {
 }
 
 // printGoApplyDryRun は dry-run モードでの変更プレビューを表示します。
-func printGoApplyDryRun(toAdd []string, skippedCount int, configPath string, fileExists bool) {
+func printGoApplyDryRun(merged *goTargetsMergeResult, configPath string, fileExists bool) {
 	fmt.Println("[dry-run] go.targets への変更プレビュー（書き込みは行いません）:")
 
-	if !fileExists && len(toAdd) > 0 {
+	hasChanges := len(merged.Added) > 0 || len(merged.Replaced) > 0
+	if !fileExists && hasChanges {
 		fmt.Printf("  ⚠️  config.yaml が存在しないため、新規作成されます: %s\n", configPath)
 	}
 
-	if len(toAdd) == 0 {
+	if !hasChanges {
 		fmt.Println("  追加対象なし（すべて既存エントリと重複）")
 	} else {
-		for _, t := range toAdd {
+		for _, t := range merged.Added {
 			fmt.Printf("  + %s\n", t)
+		}
+
+		for _, r := range merged.Replaced {
+			fmt.Printf("  ~ %s -> %s\n", r.Old, r.New)
 		}
 	}
 
-	fmt.Printf("  スキップ: %d 件（既存エントリと重複）\n", skippedCount)
+	fmt.Printf("  スキップ: %d 件（既存エントリと重複）\n", merged.SkippedCount)
 
 	if fileExists {
 		fmt.Println()
@@ -290,9 +380,9 @@ func printGoApplyDryRun(toAdd []string, skippedCount int, configPath string, fil
 }
 
 // writeGoTargets は go.targets を設定ファイルにアトミックに書き込みます。
-func writeGoTargets(cfg *config.Config, existing, toAdd []string, skippedCount int, configPath string, fileExists bool) error {
-	if len(toAdd) == 0 {
-		fmt.Printf("✅ go.targets に追加する新しいエントリはありませんでした（%d 件スキップ）\n", skippedCount)
+func writeGoTargets(cfg *config.Config, merged *goTargetsMergeResult, configPath string, fileExists bool) error {
+	if len(merged.Added) == 0 && len(merged.Replaced) == 0 {
+		fmt.Printf("✅ go.targets に追加する新しいエントリはありませんでした（%d 件スキップ）\n", merged.SkippedCount)
 		return nil
 	}
 
@@ -300,24 +390,27 @@ func writeGoTargets(cfg *config.Config, existing, toAdd []string, skippedCount i
 		fmt.Printf("config.yaml が存在しないため新規作成します: %s\n", configPath)
 	}
 
-	merged := append(append([]string(nil), existing...), toAdd...)
-
 	if cfg.Sys.Managers == nil {
 		cfg.Sys.Managers = make(map[string]config.ManagerConfig)
 	}
 
-	if _, ok := cfg.Sys.Managers["go"]; !ok {
-		cfg.Sys.Managers["go"] = make(config.ManagerConfig)
+	if _, ok := cfg.Sys.Managers[config.SysManagerGo]; !ok {
+		cfg.Sys.Managers[config.SysManagerGo] = make(config.ManagerConfig)
 	}
 
-	cfg.Sys.Managers["go"]["targets"] = merged
+	cfg.Sys.Managers[config.SysManagerGo][config.GoConfigKeyTargets] = merged.Merged
 
 	backupPath, err := config.SaveAtomic(cfg, "")
 	if err != nil {
 		return fmt.Errorf("設定ファイルの書き込みに失敗: %w", err)
 	}
 
-	fmt.Printf("✅ go.targets を更新しました（%d 件追加、%d 件スキップ）\n", len(toAdd), skippedCount)
+	if len(merged.Replaced) > 0 {
+		fmt.Printf("✅ go.targets を更新しました（%d 件追加、%d 件更新、%d 件スキップ）\n", len(merged.Added), len(merged.Replaced), merged.SkippedCount)
+	} else {
+		fmt.Printf("✅ go.targets を更新しました（%d 件追加、%d 件スキップ）\n", len(merged.Added), merged.SkippedCount)
+	}
+
 	fmt.Printf("   設定ファイル: %s\n", configPath)
 
 	if backupPath != "" {

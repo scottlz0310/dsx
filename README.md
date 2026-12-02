@@ -289,6 +289,17 @@ Bun updater は Homebrew / Scoop による本体更新との競合を避ける�
 
 Go updater は `go.targets` のうち `@latest` 対象について、インストール済みバイナリの module 情報と `go list -m -json <module>@latest` を best-effort で比較します。
 すでに最新版の Go ツールは `go install` をスキップし、判定不能なツールや固定バージョン target は従来通り安全側で `go install` を実行します。
+既定（`allow_major: true`）では Go Modules の Semantic Import Versioning（`/v2`, `/v3` 等）に従う後継メジャーバージョンの安定版も自動探索し、新しいメジャーバージョンがあれば実行時に最新メジャーのパスへ解決して更新します（`sys update` 自体は `config.yaml` を書き換えません）。手動で新メジャーを導入済みの場合でも旧メジャーへのダウングレードは行わず、設定ファイル側のパスを最新化したい場合は `dsx sys discover --apply` で `@latest` エントリを置換できます。メジャーバージョンアップを抑止したい場合は `sys.managers.go.allow_major: false` を指定します（`dsx config validate` で型や未知キーを検証できます）。
+
+```yaml
+sys:
+  managers:
+    go:
+      allow_major: true  # 既定: true（/v2, /v3 等の安定版メジャーバージョンアップへ自動追従）
+      targets:
+        - github.com/scottlz0310/mcp-docker/v3/cmd/mcp-docker@latest
+```
+
 `go.targets` に `github.com/scottlz0310/dsx/cmd/dsx` が含まれる場合、Go updater では dsx 本体を更新しません。
 dsx 本体が最新版なら非エラーでスキップし、新しい dsx バージョンがある場合は `dsx self-update` を案内します。
 
