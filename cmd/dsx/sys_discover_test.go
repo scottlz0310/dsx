@@ -394,7 +394,10 @@ func TestMergeGoTargets(t *testing.T) {
 			name:     "既存が v2@latest・検出が v3 → 新メジャーへ置換",
 			existing: []string{"github.com/scottlz0310/mcp-docker/v2/cmd/mcp-docker@latest"},
 			detected: []updater.GoBinaryInfo{
-				{PackagePath: "github.com/scottlz0310/mcp-docker/v3/cmd/mcp-docker"},
+				{
+					ModulePath:  "github.com/scottlz0310/mcp-docker/v3",
+					PackagePath: "github.com/scottlz0310/mcp-docker/v3/cmd/mcp-docker",
+				},
 			},
 			wantToAdd: nil,
 			wantReplaced: []goTargetReplacement{{
@@ -405,14 +408,43 @@ func TestMergeGoTargets(t *testing.T) {
 			wantSkipped: 0,
 		},
 		{
+			name:     "既存が v3@latest・検出が v2 → 既存の方が新しいためダウングレード置換せず skip",
+			existing: []string{"github.com/scottlz0310/mcp-docker/v3/cmd/mcp-docker@latest"},
+			detected: []updater.GoBinaryInfo{
+				{
+					ModulePath:  "github.com/scottlz0310/mcp-docker/v2",
+					PackagePath: "github.com/scottlz0310/mcp-docker/v2/cmd/mcp-docker",
+				},
+			},
+			wantToAdd:   nil,
+			wantMerged:  []string{"github.com/scottlz0310/mcp-docker/v3/cmd/mcp-docker@latest"},
+			wantSkipped: 1,
+		},
+		{
 			name:     "既存が固定バージョン v2@v2.46.0・検出が v3 → 固定バージョン保護で skip",
 			existing: []string{"github.com/scottlz0310/mcp-docker/v2/cmd/mcp-docker@v2.46.0"},
 			detected: []updater.GoBinaryInfo{
-				{PackagePath: "github.com/scottlz0310/mcp-docker/v3/cmd/mcp-docker"},
+				{
+					ModulePath:  "github.com/scottlz0310/mcp-docker/v3",
+					PackagePath: "github.com/scottlz0310/mcp-docker/v3/cmd/mcp-docker",
+				},
 			},
 			wantToAdd:   nil,
 			wantMerged:  []string{"github.com/scottlz0310/mcp-docker/v2/cmd/mcp-docker@v2.46.0"},
 			wantSkipped: 1,
+		},
+		{
+			name:     "通常サブディレクトリ /cmd/v2/cli は /cmd/cli と別コマンド扱いで置換せず追加",
+			existing: []string{"example.com/acme/tool/cmd/cli@latest"},
+			detected: []updater.GoBinaryInfo{
+				{
+					ModulePath:  "example.com/acme/tool",
+					PackagePath: "example.com/acme/tool/cmd/v2/cli",
+				},
+			},
+			wantToAdd:   []string{"example.com/acme/tool/cmd/v2/cli@latest"},
+			wantMerged:  []string{"example.com/acme/tool/cmd/cli@latest", "example.com/acme/tool/cmd/v2/cli@latest"},
+			wantSkipped: 0,
 		},
 		{
 			name:     "部分重複",

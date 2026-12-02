@@ -1,7 +1,11 @@
 package updater
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
+	"go/build"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -9,6 +13,11 @@ import (
 // maxMajorVersionProbeSteps は現在のメジャーバージョンから探索する最大ステップ数です。
 // 無限ループや過剰なネットワーク問い合わせを防ぎます。
 const maxMajorVersionProbeSteps = 10
+
+type goModDownloadJSON struct {
+	Dir   string `json:"Dir"`
+	Error string `json:"Error"`
+}
 
 // parseMajorVersionSegment は Go Modules の Semantic Import Versioning（SIV）に従い、
 // パスセグメントが v2 以降の有効なメジャーバージョン表記（例: "v2", "v3", "v10"）かを判定します。
@@ -63,36 +72,9 @@ func buildModulePathForMajor(baseModule string, major int) string {
 	return fmt.Sprintf("%s/v%d", baseModule, major)
 }
 
-// NormalizeGoPackagePath は Go パッケージパスから SIV のメジャーバージョンセグメント（/v2, /v3 等）を
-// 除いた正規化パスを返します。同一ツールのメジャーバージョン違いを照合・重複判定するために使います。
-func NormalizeGoPackagePath(packagePath string) string {
-	trimmed := strings.TrimSpace(packagePath)
-	if trimmed == "" {
-		return ""
-	}
-
-	parts := strings.Split(trimmed, "/")
-	out := make([]string, 0, len(parts))
-	removed := false
-
-	for i, part := range parts {
-		// 先頭セグメント（ホスト名など）は除外し、最初に見つかった /vN セグメントのみ取り除く
-		if i > 0 && !removed {
-			if _, ok := parseMajorVersionSegment(part); ok {
-				removed = true
-				continue
-			}
-		}
-
-		out = append(out, part)
-	}
-
-	return strings.Join(out, "/")
-}
-
-// buildPackagePathForMajor は現在の modulePath / packagePath の親子関係をもとに、
-// 指定した targetMajor に対応するパッケージパスを組み立てます。
-func buildPackagePathForMajor(modulePath, packagePath string, targetMajor int) (string, bool) {
+// extractPackageSubPath は modulePath に対する packagePath の相対サブパス（先頭 "/" 付き、ルートなら ""）を返します。
+// packagePath が modulePath 配下にない場合は false を返します。
+func extractPackageSubPath(modulePath, packagePath string) (string, bool) {
 	modulePath = strings.TrimSpace(modulePath)
 
 	packagePath = strings.TrimSpace(packagePath)
@@ -100,19 +82,85 @@ func buildPackagePathForMajor(modulePath, packagePath string, targetMajor int) (
 		return "", false
 	}
 
-	baseModule, _ := splitModuleMajor(modulePath)
-	nextModule := buildModulePathForMajor(baseModule, targetMajor)
-
 	if packagePath == modulePath {
-		return nextModule, true
+		return "", true
 	}
 
 	if strings.HasPrefix(packagePath, modulePath+"/") {
-		subPath := strings.TrimPrefix(packagePath, modulePath)
-		return nextModule + subPath, true
+		return strings.TrimPrefix(packagePath, modulePath), true
 	}
 
 	return "", false
+}
+
+// MatchGoModulePackage は baseModule と相対サブパス（"" または "/cmd/foo"）に対し、
+// targetPkgPath が同一ツールの SIV パス（v0/v1 または /v2 以降）に一致するかを厳密に判定します。
+// 通常のサブディレクトリにある "/v2" 等は誤一致しません。
+func MatchGoModulePackage(baseModule, subPath, targetPkgPath string) (targetMajor int, ok bool) {
+	baseModule = strings.TrimSpace(baseModule)
+	targetPkgPath = strings.TrimSpace(targetPkgPath)
+
+	if baseModule == "" || targetPkgPath == "" {
+		return 0, false
+	}
+
+	if targetPkgPath == baseModule+subPath {
+		return 1, true
+	}
+
+	prefix := baseModule + "/"
+	if !strings.HasPrefix(targetPkgPath, prefix) {
+		return 0, false
+	}
+
+	rest := strings.TrimPrefix(targetPkgPath, prefix)
+	if subPath == "" {
+		return parseMajorVersionSegment(rest)
+	}
+
+	if !strings.HasSuffix(rest, subPath) {
+		return 0, false
+	}
+
+	versionSeg := strings.TrimSuffix(rest, subPath)
+
+	return parseMajorVersionSegment(versionSeg)
+}
+
+// MatchGoBinaryMajorTarget は検出済みバイナリの ModulePath と PackagePath を使って、
+// targetPkgPath が同一ツールの SIV パス（同一メジャーまたは別メジャー）かを厳密に判定します。
+func MatchGoBinaryMajorTarget(info *GoBinaryInfo, targetPkgPath string) (detectedMajor, targetMajor int, ok bool) {
+	if info == nil {
+		return 0, 0, false
+	}
+
+	subPath, ok := extractPackageSubPath(info.ModulePath, info.PackagePath)
+	if !ok {
+		return 0, 0, false
+	}
+
+	baseModule, detectedMajor := splitModuleMajor(info.ModulePath)
+
+	targetMajor, ok = MatchGoModulePackage(baseModule, subPath, targetPkgPath)
+	if !ok {
+		return 0, 0, false
+	}
+
+	return detectedMajor, targetMajor, true
+}
+
+// buildPackagePathForMajor は現在の modulePath / packagePath の親子関係をもとに、
+// 指定した targetMajor に対応するパッケージパスを組み立てます。
+func buildPackagePathForMajor(modulePath, packagePath string, targetMajor int) (string, bool) {
+	subPath, ok := extractPackageSubPath(modulePath, packagePath)
+	if !ok {
+		return "", false
+	}
+
+	baseModule, _ := splitModuleMajor(modulePath)
+	nextModule := buildModulePathForMajor(baseModule, targetMajor)
+
+	return nextModule + subPath, true
 }
 
 // isStableVersionForMajor は取得したバージョン文字列が指定メジャー番号の安定版かを判定します。
@@ -152,4 +200,50 @@ func extractMajorFromVersion(version string) (int, bool) {
 	}
 
 	return major, true
+}
+
+// defaultVerifyMajorPackage は指定されたモジュール・バージョンをダウンロードし、
+// 移行先パッケージパスにインストール可能な main パッケージが存在することを検証します。
+func defaultVerifyMajorPackage(ctx context.Context, modulePath, packagePath, version string) (bool, error) {
+	subPath, ok := extractPackageSubPath(modulePath, packagePath)
+	if !ok {
+		return false, nil
+	}
+
+	output, err := runCommandOutputWithLocaleC(
+		ctx,
+		"go",
+		[]string{"mod", "download", "-json", modulePath + "@" + version},
+		"go mod download -json の実行に失敗: %w",
+	)
+	if err != nil {
+		return false, err
+	}
+
+	var payload goModDownloadJSON
+	if err := json.Unmarshal(output, &payload); err != nil {
+		return false, fmt.Errorf(
+			"go mod download -json の解析に失敗: %w",
+			buildCommandOutputErr(err, output),
+		)
+	}
+
+	if strings.TrimSpace(payload.Error) != "" || strings.TrimSpace(payload.Dir) == "" {
+		return false, nil
+	}
+
+	return verifyGoMainPackageInDir(payload.Dir, subPath), nil
+}
+
+// verifyGoMainPackageInDir は展開済みモジュールディレクトリ内の subPath に
+// 現在の環境でビルド可能な package main が存在するかを判定します。
+func verifyGoMainPackageInDir(moduleDir, subPath string) bool {
+	pkgDir := moduleDir
+	if subPath != "" {
+		pkgDir = filepath.Join(moduleDir, filepath.FromSlash(strings.TrimPrefix(subPath, "/")))
+	}
+
+	buildPkg, err := build.Default.ImportDir(pkgDir, 0)
+
+	return err == nil && buildPkg.Name == "main"
 }

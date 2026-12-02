@@ -3,6 +3,8 @@ package updater
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/scottlz0310/dsx/internal/config"
@@ -88,42 +90,71 @@ func TestSplitAndBuildModuleMajor(t *testing.T) {
 	}
 }
 
-func TestNormalizeGoPackagePath(t *testing.T) {
+func TestMatchGoBinaryMajorTarget(t *testing.T) {
 	tests := []struct {
-		name  string
-		input string
-		want  string
+		name              string
+		info              *GoBinaryInfo
+		targetPkgPath     string
+		wantDetectedMajor int
+		wantTargetMajor   int
+		wantOK            bool
 	}{
 		{
-			name:  "サブパッケージ付き v2",
-			input: "github.com/scottlz0310/mcp-docker/v2/cmd/mcp-docker",
-			want:  "github.com/scottlz0310/mcp-docker/cmd/mcp-docker",
+			name: "サブパッケージ付き v3 バイナリと v2 ターゲットは SIV 一致",
+			info: &GoBinaryInfo{
+				ModulePath:  "github.com/scottlz0310/mcp-docker/v3",
+				PackagePath: "github.com/scottlz0310/mcp-docker/v3/cmd/mcp-docker",
+			},
+			targetPkgPath:     "github.com/scottlz0310/mcp-docker/v2/cmd/mcp-docker",
+			wantDetectedMajor: 3,
+			wantTargetMajor:   2,
+			wantOK:            true,
 		},
 		{
-			name:  "サブパッケージ付き v3",
-			input: "github.com/scottlz0310/mcp-docker/v3/cmd/mcp-docker",
-			want:  "github.com/scottlz0310/mcp-docker/cmd/mcp-docker",
+			name: "ルートパッケージ v2 バイナリと v1 ターゲットは SIV 一致",
+			info: &GoBinaryInfo{
+				ModulePath:  "github.com/evilmartians/lefthook/v2",
+				PackagePath: "github.com/evilmartians/lefthook/v2",
+			},
+			targetPkgPath:     "github.com/evilmartians/lefthook",
+			wantDetectedMajor: 2,
+			wantTargetMajor:   1,
+			wantOK:            true,
 		},
 		{
-			name:  "ルートパッケージ v2",
-			input: "github.com/evilmartians/lefthook/v2",
-			want:  "github.com/evilmartians/lefthook",
+			name: "通常サブディレクトリ /cmd/v2/cli と /cmd/cli は別コマンドのため不一致",
+			info: &GoBinaryInfo{
+				ModulePath:  "example.com/acme/tool",
+				PackagePath: "example.com/acme/tool/cmd/v2/cli",
+			},
+			targetPkgPath: "example.com/acme/tool/cmd/cli",
+			wantOK:        false,
 		},
 		{
-			name:  "ルートパッケージ v1",
-			input: "github.com/evilmartians/lefthook",
-			want:  "github.com/evilmartians/lefthook",
+			name: "通常サブディレクトリ /cmd/v2/cli を持つモジュールの SIV v2 とは一致",
+			info: &GoBinaryInfo{
+				ModulePath:  "example.com/acme/tool",
+				PackagePath: "example.com/acme/tool/cmd/v2/cli",
+			},
+			targetPkgPath:     "example.com/acme/tool/v2/cmd/v2/cli",
+			wantDetectedMajor: 1,
+			wantTargetMajor:   2,
+			wantOK:            true,
 		},
 		{
-			name:  "空文字",
-			input: "   ",
-			want:  "",
+			name:          "info が nil なら不一致",
+			info:          nil,
+			targetPkgPath: "github.com/foo/bar",
+			wantOK:        false,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, NormalizeGoPackagePath(tt.input))
+			dMaj, tMaj, ok := MatchGoBinaryMajorTarget(tt.info, tt.targetPkgPath)
+			assert.Equal(t, tt.wantOK, ok)
+			assert.Equal(t, tt.wantDetectedMajor, dMaj)
+			assert.Equal(t, tt.wantTargetMajor, tMaj)
 		})
 	}
 }
@@ -211,6 +242,22 @@ func TestIsStableVersionForMajor(t *testing.T) {
 	}
 }
 
+func TestVerifyGoMainPackageInDir(t *testing.T) {
+	rootDir := t.TempDir()
+	cmdDir := filepath.Join(rootDir, "cmd", "tool")
+	libDir := filepath.Join(rootDir, "pkg", "lib")
+
+	require.NoError(t, os.MkdirAll(cmdDir, 0o755))
+	require.NoError(t, os.MkdirAll(libDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(cmdDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(libDir, "lib.go"), []byte("package lib\n"), 0o600))
+
+	assert.True(t, verifyGoMainPackageInDir(rootDir, "/cmd/tool"), "main パッケージは有効")
+	assert.False(t, verifyGoMainPackageInDir(rootDir, "/pkg/lib"), "ライブラリパッケージは無効")
+	assert.False(t, verifyGoMainPackageInDir(rootDir, "/cmd/missing"), "存在しないサブパスは無効")
+	assert.False(t, verifyGoMainPackageInDir(rootDir, ""), "ルートに Go ファイルが無い場合は無効")
+}
+
 func TestGoUpdater_MajorVersionUpgrade(t *testing.T) {
 	tests := []struct {
 		name               string
@@ -219,6 +266,7 @@ func TestGoUpdater_MajorVersionUpgrade(t *testing.T) {
 		detected           []GoBinaryInfo
 		latestVersions     map[string]string
 		latestErrs         map[string]error
+		validMajorPackages map[string]bool
 		wantUpdates        int
 		wantInstalled      []string
 		wantNewVersions    []string
@@ -237,6 +285,9 @@ func TestGoUpdater_MajorVersionUpgrade(t *testing.T) {
 				"github.com/scottlz0310/mcp-docker/v2": "v2.46.0",
 				"github.com/scottlz0310/mcp-docker/v3": "v3.0.0",
 			},
+			validMajorPackages: map[string]bool{
+				"github.com/scottlz0310/mcp-docker/v3/cmd/mcp-docker@v3.0.0": true,
+			},
 			wantUpdates:        1,
 			wantInstalled:      []string{"github.com/scottlz0310/mcp-docker/v3/cmd/mcp-docker@latest"},
 			wantCurrentVersion: []string{"v2.46.0"},
@@ -254,6 +305,9 @@ func TestGoUpdater_MajorVersionUpgrade(t *testing.T) {
 			latestVersions: map[string]string{
 				"github.com/evilmartians/lefthook":    "v1.13.6",
 				"github.com/evilmartians/lefthook/v2": "v2.2.4",
+			},
+			validMajorPackages: map[string]bool{
+				"github.com/evilmartians/lefthook/v2@v2.2.4": true,
 			},
 			wantUpdates:        1,
 			wantInstalled:      []string{"github.com/evilmartians/lefthook/v2@latest"},
@@ -274,11 +328,36 @@ func TestGoUpdater_MajorVersionUpgrade(t *testing.T) {
 				"github.com/go-task/task/v2": "v2.8.0",
 				"github.com/go-task/task/v3": "v3.40.0",
 			},
+			validMajorPackages: map[string]bool{
+				"github.com/go-task/task/v2/cmd/task@v2.8.0":  true,
+				"github.com/go-task/task/v3/cmd/task@v3.40.0": true,
+			},
 			wantUpdates:        1,
 			wantInstalled:      []string{"github.com/go-task/task/v3/cmd/task@latest"},
 			wantCurrentVersion: []string{"v1.0.0"},
 			wantNewVersions:    []string{"v3.40.0"},
 			wantPackageNames:   []string{"task"},
+		},
+		{
+			name:    "後継メジャーでコマンドパスが移設され不在なら採用せず現行メジャーの最新へ更新",
+			targets: []string{"github.com/acme/tool/v2/cmd/tool@latest"},
+			detected: []GoBinaryInfo{{
+				PackagePath:      "github.com/acme/tool/v2/cmd/tool",
+				ModulePath:       "github.com/acme/tool/v2",
+				InstalledVersion: "v2.1.0",
+			}},
+			latestVersions: map[string]string{
+				"github.com/acme/tool/v2": "v2.2.0",
+				"github.com/acme/tool/v3": "v3.0.0",
+			},
+			validMajorPackages: map[string]bool{
+				"github.com/acme/tool/v3/cmd/tool@v3.0.0": false,
+			},
+			wantUpdates:        1,
+			wantInstalled:      []string{"github.com/acme/tool/v2/cmd/tool@latest"},
+			wantCurrentVersion: []string{"v2.1.0"},
+			wantNewVersions:    []string{"v2.2.0"},
+			wantPackageNames:   []string{"tool"},
 		},
 		{
 			name:    "次メジャーがプレリリースのみの場合は昇格せず現行メジャー最新でスキップ",
@@ -310,6 +389,9 @@ func TestGoUpdater_MajorVersionUpgrade(t *testing.T) {
 				"github.com/scottlz0310/mcp-docker/v2": "v2.46.0",
 				"github.com/scottlz0310/mcp-docker/v3": "v3.0.0",
 			},
+			validMajorPackages: map[string]bool{
+				"github.com/scottlz0310/mcp-docker/v3/cmd/mcp-docker@v3.0.0": true,
+			},
 			wantUpdates:   0,
 			wantInstalled: nil,
 		},
@@ -328,6 +410,38 @@ func TestGoUpdater_MajorVersionUpgrade(t *testing.T) {
 			wantInstalled: nil,
 		},
 		{
+			name:    "config が v1 のまま v2 導入済みで v2 の照会が失敗しても旧 v1 パスへダウングレードしない",
+			targets: []string{"example.com/acme/tool@latest"},
+			detected: []GoBinaryInfo{{
+				PackagePath:      "example.com/acme/tool/v2",
+				ModulePath:       "example.com/acme/tool/v2",
+				InstalledVersion: "v2.0.0",
+			}},
+			latestErrs: map[string]error{
+				"example.com/acme/tool/v2": errors.New("proxy temporarily unavailable"),
+			},
+			wantUpdates:      1,
+			wantInstalled:    []string{"example.com/acme/tool/v2@latest"},
+			wantNewVersions:  []string{"@latest"},
+			wantPackageNames: []string{"tool"},
+		},
+		{
+			name:    "config が v1 のまま v2 導入済みで v2 の照会が空応答でも旧 v1 パスへダウングレードしない",
+			targets: []string{"example.com/acme/tool@latest"},
+			detected: []GoBinaryInfo{{
+				PackagePath:      "example.com/acme/tool/v2",
+				ModulePath:       "example.com/acme/tool/v2",
+				InstalledVersion: "v2.0.0",
+			}},
+			latestVersions: map[string]string{
+				"example.com/acme/tool/v2": "",
+			},
+			wantUpdates:      1,
+			wantInstalled:    []string{"example.com/acme/tool/v2@latest"},
+			wantNewVersions:  []string{"@latest"},
+			wantPackageNames: []string{"tool"},
+		},
+		{
 			name:    "config が v2 のままで手動導入済み v3.0.0 に v3.1.0 が出たら v3 として更新",
 			targets: []string{"github.com/scottlz0310/mcp-docker/v2/cmd/mcp-docker@latest"},
 			detected: []GoBinaryInfo{{
@@ -343,6 +457,22 @@ func TestGoUpdater_MajorVersionUpgrade(t *testing.T) {
 			wantCurrentVersion: []string{"v3.0.0"},
 			wantNewVersions:    []string{"v3.1.0"},
 			wantPackageNames:   []string{"mcp-docker"},
+		},
+		{
+			name:    "サブディレクトリに /v2 を含む別コマンドには誤一致しない",
+			targets: []string{"example.com/acme/tool/cmd/cli@latest"},
+			detected: []GoBinaryInfo{{
+				PackagePath:      "example.com/acme/tool/cmd/v2/cli",
+				ModulePath:       "example.com/acme/tool",
+				InstalledVersion: "v1.0.0",
+			}},
+			latestVersions: map[string]string{
+				"example.com/acme/tool": "v1.0.0",
+			},
+			wantUpdates:      1,
+			wantInstalled:    []string{"example.com/acme/tool/cmd/cli@latest"},
+			wantNewVersions:  []string{"@latest"},
+			wantPackageNames: []string{"cli"},
 		},
 		{
 			name:    "固定バージョン target はメジャーアップ対象外",
@@ -380,6 +510,10 @@ func TestGoUpdater_MajorVersionUpgrade(t *testing.T) {
 				}
 
 				return "", errors.New("no matching versions for query \"latest\"")
+			}
+
+			g.verifyMajorPackage = func(_ context.Context, _, packagePath, version string) (bool, error) {
+				return tt.validMajorPackages[packagePath+"@"+version], nil
 			}
 
 			var installed []string

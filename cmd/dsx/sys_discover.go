@@ -240,14 +240,12 @@ func extractGoTargets(cfg *config.Config) []string {
 }
 
 type goTargetIndex struct {
-	exact      map[string]int
-	normalized map[string]int
+	exact map[string]int
 }
 
 func buildGoTargetIndex(existing []string) goTargetIndex {
 	idx := goTargetIndex{
-		exact:      make(map[string]int, len(existing)),
-		normalized: make(map[string]int, len(existing)),
+		exact: make(map[string]int, len(existing)),
 	}
 
 	for i, e := range existing {
@@ -255,22 +253,15 @@ func buildGoTargetIndex(existing []string) goTargetIndex {
 		if _, ok := idx.exact[pkgPath]; !ok {
 			idx.exact[pkgPath] = i
 		}
-
-		normPath := updater.NormalizeGoPackagePath(pkgPath)
-		if normPath != "" {
-			if _, ok := idx.normalized[normPath]; !ok {
-				idx.normalized[normPath] = i
-			}
-		}
 	}
 
 	return idx
 }
 
 // mergeGoTargets は既存の go.targets と検出バイナリをマージします。
-// 重複判定は完全一致および SIV メジャーバージョンを除いた正規化パスで行います。
-// 既存エントリが @latest（またはバージョン未指定）でメジャーバージョンだけ異なる場合は新パスへ置換します。
-// 既存エントリの固定バージョンは変更しません。
+// 重複判定は完全一致および検出バイナリの ModulePath に基づく厳密な SIV 照合で行います。
+// 既存エントリが @latest（またはバージョン未指定）かつ検出側がより新しいメジャーの場合のみ新パスへ置換します。
+// 既存エントリの固定バージョンや、既存の方が新しいメジャーの場合は保護してスキップします。
 func mergeGoTargets(existing []string, detected []updater.GoBinaryInfo) goTargetsMergeResult {
 	index := buildGoTargetIndex(existing)
 	res := goTargetsMergeResult{
@@ -282,6 +273,17 @@ func mergeGoTargets(existing []string, detected []updater.GoBinaryInfo) goTarget
 	}
 
 	return res
+}
+
+func findSIVMatchedTargetIndex(merged []string, info *updater.GoBinaryInfo) (idx, detectedMajor, existingMajor int, ok bool) {
+	for i, e := range merged {
+		dMaj, eMaj, matched := updater.MatchGoBinaryMajorTarget(info, packagePathFrom(e))
+		if matched {
+			return i, dMaj, eMaj, true
+		}
+	}
+
+	return -1, 0, 0, false
 }
 
 func mergeOneGoTarget(res *goTargetsMergeResult, index *goTargetIndex, info *updater.GoBinaryInfo) {
@@ -297,10 +299,9 @@ func mergeOneGoTarget(res *goTargetsMergeResult, index *goTargetIndex, info *upd
 		return
 	}
 
-	normPath := updater.NormalizeGoPackagePath(pkgPath)
-	if idx, ok := index.normalized[normPath]; ok && normPath != "" {
+	if idx, detectedMajor, existingMajor, ok := findSIVMatchedTargetIndex(res.Merged, info); ok {
 		oldTarget := res.Merged[idx]
-		if isLatestOrUnversionedGoTarget(oldTarget) {
+		if isLatestOrUnversionedGoTarget(oldTarget) && detectedMajor > existingMajor {
 			res.Merged[idx] = target
 			res.Replaced = append(res.Replaced, goTargetReplacement{
 				Old: oldTarget,
@@ -308,7 +309,7 @@ func mergeOneGoTarget(res *goTargetsMergeResult, index *goTargetIndex, info *upd
 			})
 			index.exact[pkgPath] = idx
 		} else {
-			// 固定バージョン指定の既存エントリは保護する
+			// 固定バージョン指定や、設定側の方が新しいメジャーのエントリは保護する
 			res.SkippedCount++
 		}
 
@@ -318,11 +319,7 @@ func mergeOneGoTarget(res *goTargetsMergeResult, index *goTargetIndex, info *upd
 	idx := len(res.Merged)
 	res.Merged = append(res.Merged, target)
 	res.Added = append(res.Added, target)
-
 	index.exact[pkgPath] = idx
-	if normPath != "" {
-		index.normalized[normPath] = idx
-	}
 }
 
 // isLatestOrUnversionedGoTarget は target が @latest 指定またはバージョン未指定かを返します。

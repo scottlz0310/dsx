@@ -37,6 +37,7 @@ type GoUpdater struct {
 
 	discoverGoBinaries  func(context.Context) (*DiscoverResult, error)
 	latestModuleVersion func(context.Context, string) (string, error)
+	verifyMajorPackage  func(context.Context, string, string, string) (bool, error)
 	installGoTarget     func(context.Context, string) error
 	selfUpdateCheck     func(context.Context, string) (*selfupdate.Info, error)
 	currentVersion      string
@@ -222,16 +223,80 @@ type goListModuleJSON struct {
 	Version string `json:"Version"`
 }
 
+type latestModuleResult struct {
+	Version string
+	Err     error
+}
+
+type verifyPackageResult struct {
+	Valid bool
+	Err   error
+}
+
 type resolvedModuleLatest struct {
-	ModulePath string
-	Major      int
-	Version    string
-	Err        error
+	ModulePath  string
+	PackagePath string
+	Major       int
+	Version     string
+	Err         error
+}
+
+type goLookupCache struct {
+	mu      sync.Mutex
+	latest  map[string]latestModuleResult
+	verifed map[string]verifyPackageResult
+}
+
+func newGoLookupCache() *goLookupCache {
+	return &goLookupCache{
+		latest:  make(map[string]latestModuleResult),
+		verifed: make(map[string]verifyPackageResult),
+	}
+}
+
+func (c *goLookupCache) getLatest(ctx context.Context, g *GoUpdater, modulePath string) latestModuleResult {
+	c.mu.Lock()
+	if res, ok := c.latest[modulePath]; ok {
+		c.mu.Unlock()
+
+		return res
+	}
+	c.mu.Unlock()
+
+	version, err := g.getLatestModuleVersion(ctx, modulePath)
+	res := latestModuleResult{Version: version, Err: err}
+
+	c.mu.Lock()
+	c.latest[modulePath] = res
+	c.mu.Unlock()
+
+	return res
+}
+
+func (c *goLookupCache) verifyPackage(ctx context.Context, g *GoUpdater, modulePath, packagePath, version string) verifyPackageResult {
+	key := modulePath + "|" + packagePath + "|" + version
+
+	c.mu.Lock()
+	if res, ok := c.verifed[key]; ok {
+		c.mu.Unlock()
+
+		return res
+	}
+	c.mu.Unlock()
+
+	valid, err := g.verifyGoMajorPackage(ctx, modulePath, packagePath, version)
+	res := verifyPackageResult{Valid: valid, Err: err}
+
+	c.mu.Lock()
+	c.verifed[key] = res
+	c.mu.Unlock()
+
+	return res
 }
 
 type goBinaryIndex struct {
-	byPackage    map[string]*GoBinaryInfo
-	byNormalized map[string]*GoBinaryInfo
+	byPackage map[string]*GoBinaryInfo
+	detected  []*GoBinaryInfo
 }
 
 func (idx *goBinaryIndex) find(packagePath string) (*GoBinaryInfo, bool) {
@@ -243,14 +308,19 @@ func (idx *goBinaryIndex) find(packagePath string) (*GoBinaryInfo, bool) {
 		return info, true
 	}
 
-	normalized := NormalizeGoPackagePath(packagePath)
-	if normalized == "" {
-		return nil, false
+	var matched *GoBinaryInfo
+
+	for _, info := range idx.detected {
+		if _, _, ok := MatchGoBinaryMajorTarget(info, packagePath); !ok {
+			continue
+		}
+
+		if matched == nil || isNewerMajorBinary(info, matched) {
+			matched = info
+		}
 	}
 
-	info, ok := idx.byNormalized[normalized]
-
-	return info, ok
+	return matched, matched != nil
 }
 
 func (g *GoUpdater) planGoTargets(ctx context.Context, currentVersion string) (*goUpdatePlan, error) {
@@ -271,7 +341,7 @@ func (g *GoUpdater) planGoTargets(ctx context.Context, currentVersion string) (*
 
 	installedIndex := buildGoBinaryIndex(discovered)
 
-	latestCache, err := g.prefetchLatestModules(ctx, targets, installedIndex)
+	resolvedByPkg, err := g.prefetchLatestTargets(ctx, targets, installedIndex)
 	if err != nil {
 		return nil, err
 	}
@@ -279,7 +349,7 @@ func (g *GoUpdater) planGoTargets(ctx context.Context, currentVersion string) (*
 	plan := &goUpdatePlan{DiscoveryWarning: discoveryWarning}
 
 	for _, target := range targets {
-		decision, err := g.planGoTarget(ctx, target, installedIndex, latestCache, currentVersion)
+		decision, err := g.planGoTarget(ctx, target, installedIndex, resolvedByPkg, currentVersion)
 		if err != nil {
 			return nil, err
 		}
@@ -290,33 +360,46 @@ func (g *GoUpdater) planGoTargets(ctx context.Context, currentVersion string) (*
 	return plan, nil
 }
 
-func (g *GoUpdater) prefetchLatestModules(
+type goPrefetchItem struct {
+	ModulePath  string
+	PackagePath string
+}
+
+func (g *GoUpdater) prefetchLatestTargets(
 	ctx context.Context,
 	targets []parsedGoTarget,
 	installedIndex *goBinaryIndex,
 ) (map[string]resolvedModuleLatest, error) {
-	uniqueModules := collectUniqueGoModules(targets, installedIndex)
-	if len(uniqueModules) == 0 {
+	items := collectGoPrefetchItems(targets, installedIndex)
+	if len(items) == 0 {
 		return make(map[string]resolvedModuleLatest), nil
 	}
 
-	// 1 件のみの場合は goroutine を起動せず同期実行する
-	if len(uniqueModules) == 1 {
-		mod := uniqueModules[0]
+	cache := newGoLookupCache()
 
-		resolved := g.resolveLatestModule(ctx, mod)
+	// 1 件のみの場合は goroutine を起動せず同期実行する
+	if len(items) == 1 {
+		item := items[0]
+
+		resolved := g.resolveLatestForPackage(ctx, item.ModulePath, item.PackagePath, cache)
 		if isContextError(resolved.Err) {
 			return nil, resolved.Err
 		}
 
-		return map[string]resolvedModuleLatest{mod: resolved}, nil
+		return map[string]resolvedModuleLatest{item.PackagePath: resolved}, nil
 	}
 
-	return g.resolveModulesConcurrently(ctx, uniqueModules)
+	// 同一モジュールを共有する複数パッケージでも go list -m が重複しないよう、
+	// まずユニークな ModulePath の現行最新をキャッシュに温める。
+	if err := g.warmModuleLatestCache(ctx, items, cache); err != nil {
+		return nil, err
+	}
+
+	return g.resolveItemsConcurrently(ctx, items, cache)
 }
 
-func collectUniqueGoModules(targets []parsedGoTarget, installedIndex *goBinaryIndex) []string {
-	uniqueModules := make([]string, 0, len(targets))
+func collectGoPrefetchItems(targets []parsedGoTarget, installedIndex *goBinaryIndex) []goPrefetchItem {
+	items := make([]goPrefetchItem, 0, len(targets))
 	seen := make(map[string]struct{}, len(targets))
 
 	for _, target := range targets {
@@ -329,19 +412,82 @@ func collectUniqueGoModules(targets []parsedGoTarget, installedIndex *goBinaryIn
 			continue
 		}
 
-		if _, exists := seen[info.ModulePath]; exists {
+		if _, exists := seen[info.PackagePath]; exists {
 			continue
 		}
 
-		seen[info.ModulePath] = struct{}{}
-		uniqueModules = append(uniqueModules, info.ModulePath)
+		seen[info.PackagePath] = struct{}{}
+		items = append(items, goPrefetchItem{
+			ModulePath:  info.ModulePath,
+			PackagePath: info.PackagePath,
+		})
 	}
 
-	return uniqueModules
+	return items
 }
 
-func (g *GoUpdater) resolveModulesConcurrently(ctx context.Context, uniqueModules []string) (map[string]resolvedModuleLatest, error) {
-	results := make(map[string]resolvedModuleLatest, len(uniqueModules))
+func (g *GoUpdater) warmModuleLatestCache(ctx context.Context, items []goPrefetchItem, cache *goLookupCache) error {
+	uniqueMods := make([]string, 0, len(items))
+	seen := make(map[string]struct{}, len(items))
+
+	for _, item := range items {
+		if _, ok := seen[item.ModulePath]; ok {
+			continue
+		}
+
+		seen[item.ModulePath] = struct{}{}
+		uniqueMods = append(uniqueMods, item.ModulePath)
+	}
+
+	sem := make(chan struct{}, maxGoLatestConcurrency)
+
+	var (
+		mu     sync.Mutex
+		wg     sync.WaitGroup
+		ctxErr error
+	)
+
+	for _, mod := range uniqueMods {
+		wg.Add(1)
+
+		go func(modulePath string) {
+			defer wg.Done()
+
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				mu.Lock()
+				if ctxErr == nil {
+					ctxErr = ctx.Err()
+				}
+				mu.Unlock()
+
+				return
+			}
+
+			res := cache.getLatest(ctx, g, modulePath)
+			if isContextError(res.Err) {
+				mu.Lock()
+				if ctxErr == nil {
+					ctxErr = res.Err
+				}
+				mu.Unlock()
+			}
+		}(mod)
+	}
+
+	wg.Wait()
+
+	return ctxErr
+}
+
+func (g *GoUpdater) resolveItemsConcurrently(
+	ctx context.Context,
+	items []goPrefetchItem,
+	cache *goLookupCache,
+) (map[string]resolvedModuleLatest, error) {
+	results := make(map[string]resolvedModuleLatest, len(items))
 	sem := make(chan struct{}, maxGoLatestConcurrency)
 
 	var (
@@ -358,10 +504,10 @@ func (g *GoUpdater) resolveModulesConcurrently(ctx context.Context, uniqueModule
 		mu.Unlock()
 	}
 
-	for _, mod := range uniqueModules {
+	for _, item := range items {
 		wg.Add(1)
 
-		go func(modulePath string) {
+		go func(targetItem goPrefetchItem) {
 			defer wg.Done()
 
 			select {
@@ -373,7 +519,7 @@ func (g *GoUpdater) resolveModulesConcurrently(ctx context.Context, uniqueModule
 				return
 			}
 
-			resolved := g.resolveLatestModule(ctx, modulePath)
+			resolved := g.resolveLatestForPackage(ctx, targetItem.ModulePath, targetItem.PackagePath, cache)
 			if isContextError(resolved.Err) {
 				recordCtxErr(resolved.Err)
 
@@ -381,9 +527,9 @@ func (g *GoUpdater) resolveModulesConcurrently(ctx context.Context, uniqueModule
 			}
 
 			mu.Lock()
-			results[modulePath] = resolved
+			results[targetItem.PackagePath] = resolved
 			mu.Unlock()
-		}(mod)
+		}(item)
 	}
 
 	wg.Wait()
@@ -399,30 +545,44 @@ func isContextError(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
-func (g *GoUpdater) resolveLatestModule(ctx context.Context, modulePath string) resolvedModuleLatest {
+func (g *GoUpdater) resolveLatestForPackage(
+	ctx context.Context,
+	modulePath, packagePath string,
+	cache *goLookupCache,
+) resolvedModuleLatest {
 	baseModule, currentMajor := splitModuleMajor(modulePath)
 
-	version, err := g.getLatestModuleVersion(ctx, modulePath)
-	if err != nil {
+	current := cache.getLatest(ctx, g, modulePath)
+	if current.Err != nil {
 		return resolvedModuleLatest{
-			ModulePath: modulePath,
-			Major:      currentMajor,
-			Err:        err,
+			ModulePath:  modulePath,
+			PackagePath: packagePath,
+			Major:       currentMajor,
+			Err:         current.Err,
 		}
 	}
 
 	resolved := resolvedModuleLatest{
-		ModulePath: modulePath,
-		Major:      currentMajor,
-		Version:    version,
+		ModulePath:  modulePath,
+		PackagePath: packagePath,
+		Major:       currentMajor,
+		Version:     current.Version,
 	}
 
-	if version == "" || !g.allowMajor() {
+	if current.Version == "" || !g.allowMajor() {
 		return resolved
 	}
 
-	// 次のメジャーバージョン（v2, v3, ...）が存在するか順次探索する
-	startMajor := currentMajor + 1
+	return g.probeNextMajorPackages(ctx, baseModule, modulePath, packagePath, resolved, cache)
+}
+
+func (g *GoUpdater) probeNextMajorPackages(
+	ctx context.Context,
+	baseModule, currentModule, currentPkg string,
+	resolved resolvedModuleLatest,
+	cache *goLookupCache,
+) resolvedModuleLatest {
+	startMajor := resolved.Major + 1
 	if startMajor < 2 {
 		startMajor = 2
 	}
@@ -431,34 +591,58 @@ func (g *GoUpdater) resolveLatestModule(ctx context.Context, modulePath string) 
 		nextMajor := startMajor + step
 		candidateModule := buildModulePathForMajor(baseModule, nextMajor)
 
-		nextVersion, nextErr := g.getLatestModuleVersion(ctx, candidateModule)
-		if nextErr != nil {
-			if errors.Is(nextErr, context.Canceled) || errors.Is(nextErr, context.DeadlineExceeded) {
-				return resolvedModuleLatest{
-					ModulePath: candidateModule,
-					Major:      nextMajor,
-					Err:        nextErr,
-				}
-			}
-
-			// 存在しないメジャーバージョン等に到達したら探索終了
+		candidatePkg, ok := buildPackagePathForMajor(currentModule, currentPkg, nextMajor)
+		if !ok {
 			break
 		}
 
-		if !isStableVersionForMajor(nextVersion, nextMajor) {
-			// プレリリース版や空文字の場合は安定版メジャーアップ対象にしない
+		nextLatest := cache.getLatest(ctx, g, candidateModule)
+		if isContextError(nextLatest.Err) {
+			return resolvedModuleLatest{
+				ModulePath:  candidateModule,
+				PackagePath: candidatePkg,
+				Major:       nextMajor,
+				Err:         nextLatest.Err,
+			}
+		}
+
+		if nextLatest.Err != nil || !isStableVersionForMajor(nextLatest.Version, nextMajor) {
+			break
+		}
+
+		verified := cache.verifyPackage(ctx, g, candidateModule, candidatePkg, nextLatest.Version)
+		if isContextError(verified.Err) {
+			return resolvedModuleLatest{
+				ModulePath:  candidateModule,
+				PackagePath: candidatePkg,
+				Major:       nextMajor,
+				Err:         verified.Err,
+			}
+		}
+
+		if verified.Err != nil || !verified.Valid {
+			// 後継モジュールに対象の main パッケージが存在しない場合は採用しない
 			break
 		}
 
 		resolved.ModulePath = candidateModule
+		resolved.PackagePath = candidatePkg
 		resolved.Major = nextMajor
-		resolved.Version = nextVersion
+		resolved.Version = nextLatest.Version
 	}
 
 	return resolved
 }
 
-func (g *GoUpdater) planGoTarget(ctx context.Context, target parsedGoTarget, installedIndex *goBinaryIndex, latestCache map[string]resolvedModuleLatest, currentVersion string) (*goTargetDecision, error) {
+func (g *GoUpdater) verifyGoMajorPackage(ctx context.Context, modulePath, packagePath, version string) (bool, error) {
+	if g.verifyMajorPackage != nil {
+		return g.verifyMajorPackage(ctx, modulePath, packagePath, version)
+	}
+
+	return defaultVerifyMajorPackage(ctx, modulePath, packagePath, version)
+}
+
+func (g *GoUpdater) planGoTarget(ctx context.Context, target parsedGoTarget, installedIndex *goBinaryIndex, resolvedByPkg map[string]resolvedModuleLatest, currentVersion string) (*goTargetDecision, error) {
 	if isDSXSelfPackage(target.PackagePath) {
 		return g.planDSXSelfTarget(ctx, target, currentVersion)
 	}
@@ -472,45 +656,60 @@ func (g *GoUpdater) planGoTarget(ctx context.Context, target parsedGoTarget, ins
 		return newUnknownDecision(target, "対応するバイナリが見つかりません"), nil
 	}
 
-	return g.planLatestGoTarget(ctx, target, info, latestCache), nil
+	return g.planLatestGoTarget(ctx, target, info, resolvedByPkg), nil
 }
 
-func (g *GoUpdater) planLatestGoTarget(ctx context.Context, target parsedGoTarget, info *GoBinaryInfo, latestCache map[string]resolvedModuleLatest) *goTargetDecision {
+// resolveEffectiveGoTarget は検出済みバイナリが設定より新しいメジャーを持つ場合、
+// 照会失敗や判定不能時でも旧メジャーへフォールバック（ダウングレード）しないよう対象パスを確定します。
+func resolveEffectiveGoTarget(target parsedGoTarget, info *GoBinaryInfo) parsedGoTarget {
+	if info == nil || info.PackagePath == "" {
+		return target
+	}
+
+	if info.PackagePath == target.PackagePath {
+		return target
+	}
+
+	if detectedMajor, targetMajor, ok := MatchGoBinaryMajorTarget(info, target.PackagePath); ok && detectedMajor > targetMajor {
+		effective := target
+		effective.PackagePath = info.PackagePath
+		effective.InstallTarget = info.PackagePath + latestVersionSuffix
+
+		return effective
+	}
+
+	return target
+}
+
+func (g *GoUpdater) planLatestGoTarget(ctx context.Context, target parsedGoTarget, info *GoBinaryInfo, resolvedByPkg map[string]resolvedModuleLatest) *goTargetDecision {
+	effectiveTarget := resolveEffectiveGoTarget(target, info)
+
 	if info.ModulePath == "" {
-		return newUnknownDecision(target, "ModulePath が空です")
+		return newUnknownDecision(effectiveTarget, "ModulePath が空です")
 	}
 
 	if info.InstalledVersion == "" || info.InstalledVersion == selfupdate.DevelVersion {
-		return newUnknownDecision(target, "InstalledVersion が比較不能です")
+		return newUnknownDecision(effectiveTarget, "InstalledVersion が比較不能です")
 	}
 
-	latest, ok := latestCache[info.ModulePath]
+	latest, ok := resolvedByPkg[info.PackagePath]
 	if !ok {
-		latest = g.resolveLatestModule(ctx, info.ModulePath)
-		latestCache[info.ModulePath] = latest
+		latest = g.resolveLatestForPackage(ctx, info.ModulePath, info.PackagePath, newGoLookupCache())
+		resolvedByPkg[info.PackagePath] = latest
 	}
 
 	if latest.Err != nil {
-		return newUnknownDecision(target, fmt.Sprintf("latest version の取得に失敗しました: %v", latest.Err))
+		return newUnknownDecision(effectiveTarget, fmt.Sprintf("latest version の取得に失敗しました: %v", latest.Err))
 	}
 
 	if latest.Version == "" {
-		return newUnknownDecision(target, "latest version が空です")
+		return newUnknownDecision(effectiveTarget, "latest version が空です")
 	}
 
-	// 実際にインストール対象とするパッケージパスを決定する。
-	// 既定はインストール済みバイナリの PackagePath を使うことで、config.yaml が旧メジャーのままでも
-	// 既に新しいメジャーを手動導入済みのバイナリをダウングレードしない。
-	effectivePkgPath := info.PackagePath
-	if latest.ModulePath != info.ModulePath {
-		if nextPkg, ok := buildPackagePathForMajor(info.ModulePath, info.PackagePath, latest.Major); ok {
-			effectivePkgPath = nextPkg
-		}
+	if latest.PackagePath != "" {
+		effectiveTarget.PackagePath = latest.PackagePath
+		effectiveTarget.InstallTarget = latest.PackagePath + latestVersionSuffix
 	}
-
-	effectiveTarget := target
-	effectiveTarget.PackagePath = effectivePkgPath
-	effectiveTarget.InstallTarget = effectivePkgPath + latestVersionSuffix
 
 	if info.InstalledVersion == latest.Version && info.ModulePath == latest.ModulePath {
 		return newLatestSkipDecision(effectiveTarget, info, latest.Version)
@@ -544,12 +743,13 @@ func (g *GoUpdater) discoverInstalledGoBinaries(ctx context.Context) (*DiscoverR
 
 func buildGoBinaryIndex(result *DiscoverResult) *goBinaryIndex {
 	idx := &goBinaryIndex{
-		byPackage:    make(map[string]*GoBinaryInfo),
-		byNormalized: make(map[string]*GoBinaryInfo),
+		byPackage: make(map[string]*GoBinaryInfo),
 	}
 	if result == nil {
 		return idx
 	}
+
+	idx.detected = make([]*GoBinaryInfo, 0, len(result.Detected))
 
 	for i := range result.Detected {
 		info := &result.Detected[i]
@@ -558,16 +758,7 @@ func buildGoBinaryIndex(result *DiscoverResult) *goBinaryIndex {
 		}
 
 		idx.byPackage[info.PackagePath] = info
-
-		normalized := NormalizeGoPackagePath(info.PackagePath)
-		if normalized == "" {
-			continue
-		}
-
-		existing, exists := idx.byNormalized[normalized]
-		if !exists || isNewerMajorBinary(info, existing) {
-			idx.byNormalized[normalized] = info
-		}
+		idx.detected = append(idx.detected, info)
 	}
 
 	return idx
@@ -615,7 +806,13 @@ func parseGoTarget(raw string) (parsedGoTarget, error) {
 }
 
 func isDSXSelfPackage(packagePath string) bool {
-	return NormalizeGoPackagePath(packagePath) == NormalizeGoPackagePath(selfupdate.GoInstallPackage)
+	if packagePath == selfupdate.GoInstallPackage {
+		return true
+	}
+
+	_, ok := MatchGoModulePackage("github.com/scottlz0310/dsx", "/cmd/dsx", packagePath)
+
+	return ok
 }
 
 func (g *GoUpdater) planDSXSelfTarget(ctx context.Context, target parsedGoTarget, currentVersion string) (*goTargetDecision, error) {
