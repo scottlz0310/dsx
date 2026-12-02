@@ -2,7 +2,6 @@ package updater
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os/exec"
 	"strconv"
@@ -12,11 +11,6 @@ import (
 // maxMajorVersionProbeSteps は現在のメジャーバージョンから探索する最大ステップ数です。
 // 無限ループや過剰なネットワーク問い合わせを防ぎます。
 const maxMajorVersionProbeSteps = 10
-
-type goModDownloadJSON struct {
-	Dir   string `json:"Dir"`
-	Error string `json:"Error"`
-}
 
 // parseMajorVersionSegment は Go Modules の Semantic Import Versioning（SIV）に従い、
 // パスセグメントが v2 以降の有効なメジャーバージョン表記（例: "v2", "v3", "v10"）かを判定します。
@@ -201,55 +195,23 @@ func extractMajorFromVersion(version string) (int, bool) {
 	return major, true
 }
 
-// defaultVerifyMajorPackage は指定されたモジュール・バージョンをダウンロードし、
-// 移行先パッケージパスにインストール可能な main パッケージが存在することを検証します。
-func defaultVerifyMajorPackage(ctx context.Context, modulePath, packagePath, version string) (bool, error) {
-	subPath, ok := extractPackageSubPath(modulePath, packagePath)
-	if !ok {
+// defaultVerifyMajorPackage は実際の `go install -n <packagePath>@<version>` を実行し、
+// 現在の Go 環境・ビルド条件（GOFLAGS / GOOS / GOARCH 等）のままバージョン指定インストールが可能か
+// （package main の存在、replace / exclude ディレクティブの拒否等を含む）を検証します。
+func defaultVerifyMajorPackage(ctx context.Context, _, packagePath, version string) (bool, error) {
+	packagePath = strings.TrimSpace(packagePath)
+
+	version = strings.TrimSpace(version)
+	if packagePath == "" || version == "" {
 		return false, nil
-	}
-
-	output, err := runCommandOutputWithLocaleC(
-		ctx,
-		"go",
-		[]string{"mod", "download", "-json", modulePath + "@" + version},
-		"go mod download -json の実行に失敗: %w",
-	)
-	if err != nil {
-		return false, err
-	}
-
-	var payload goModDownloadJSON
-	if err := json.Unmarshal(output, &payload); err != nil {
-		return false, fmt.Errorf(
-			"go mod download -json の解析に失敗: %w",
-			buildCommandOutputErr(err, output),
-		)
-	}
-
-	if strings.TrimSpace(payload.Error) != "" || strings.TrimSpace(payload.Dir) == "" {
-		return false, nil
-	}
-
-	return verifyGoMainPackageInDir(ctx, payload.Dir, subPath)
-}
-
-// verifyGoMainPackageInDir は展開済みモジュールディレクトリ内で実際の go list を実行し、
-// 現在の Go 環境・ビルド条件（GOFLAGS / GOOS / GOARCH 等）でビルド可能な package main が存在するかを判定します。
-func verifyGoMainPackageInDir(ctx context.Context, moduleDir, subPath string) (bool, error) {
-	relPkg := "."
-	if subPath != "" {
-		relPkg = "." + subPath
 	}
 
 	env := append(localeCEnv(), "GOWORK=off")
 
-	cmd := exec.CommandContext(ctx, "go", "list", "-f", "{{.Name}}", relPkg)
-	cmd.Dir = moduleDir
+	cmd := exec.CommandContext(ctx, "go", "install", "-n", packagePath+"@"+version)
 	cmd.Env = env
 
-	output, err := cmd.CombinedOutput()
-	if err != nil {
+	if _, err := cmd.CombinedOutput(); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return false, ctxErr
 		}
@@ -257,5 +219,5 @@ func verifyGoMainPackageInDir(ctx context.Context, moduleDir, subPath string) (b
 		return false, nil
 	}
 
-	return strings.TrimSpace(string(output)) == "main", nil
+	return true, nil
 }

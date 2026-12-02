@@ -19,6 +19,9 @@ import (
 // maxGoLatestConcurrency は Go モジュールの最新バージョン確認を並列実行する際の上限数です。
 const maxGoLatestConcurrency = 4
 
+// goConfigDriftHintMessage は config.yaml の go.targets が旧メジャーのまま乖離している場合に表示する案内です。
+const goConfigDriftHintMessage = "💡 config.yaml の go.targets に旧メジャー指定が残っています。設定を最新化するには `dsx sys discover --apply` を実行してください"
+
 // goTargetsEmptyMessage は go.targets が未設定の際に Check / Update が返すメッセージです。
 // 単一の定数で管理することで文言の不整合を防ぎます。
 const goTargetsEmptyMessage = "Go updater の targets は未設定です。\n" +
@@ -150,8 +153,14 @@ func (g *GoUpdater) Update(ctx context.Context, opts UpdateOptions) (*UpdateResu
 		result.Packages = planPackages(plan.installTargets())
 		result.Message = plan.dryRunMessage()
 
+		if plan.hasSkippedConfigDrift() {
+			result.Message += "\n" + goConfigDriftHintMessage
+		}
+
 		return result, nil
 	}
+
+	driftedAfterUpdate := plan.hasSkippedConfigDrift()
 
 	// 各ツールを順番に更新
 	for _, target := range plan.installTargets() {
@@ -169,12 +178,20 @@ func (g *GoUpdater) Update(ctx context.Context, opts UpdateOptions) (*UpdateResu
 
 		result.UpdatedCount++
 		result.Packages = append(result.Packages, target.PackageInfo())
+
+		if target.ConfigDrifted {
+			driftedAfterUpdate = true
+		}
 	}
 
 	if result.FailedCount > 0 {
 		result.Message = fmt.Sprintf("%d 件更新、%d 件失敗", result.UpdatedCount, result.FailedCount)
 	} else {
 		result.Message = plan.updateMessage(result.UpdatedCount)
+	}
+
+	if driftedAfterUpdate {
+		result.Message += "\n" + goConfigDriftHintMessage
 	}
 
 	return result, nil
@@ -212,11 +229,22 @@ type goTargetDecision struct {
 	LatestVersion  string
 	Reason         string
 	Action         goTargetAction
+	ConfigDrifted  bool
 }
 
 type goUpdatePlan struct {
 	Decisions        []*goTargetDecision
 	DiscoveryWarning string
+}
+
+func (p *goUpdatePlan) hasSkippedConfigDrift() bool {
+	for _, decision := range p.Decisions {
+		if decision.Action == goTargetSkipLatest && decision.ConfigDrifted {
+			return true
+		}
+	}
+
+	return false
 }
 
 type goListModuleJSON struct {
@@ -688,12 +716,18 @@ func resolveEffectiveGoTarget(target parsedGoTarget, info *GoBinaryInfo) parsedG
 func (g *GoUpdater) planLatestGoTarget(ctx context.Context, target parsedGoTarget, info *GoBinaryInfo, resolvedByPkg map[string]resolvedModuleLatest) *goTargetDecision {
 	effectiveTarget := resolveEffectiveGoTarget(target, info)
 
+	markDrift := func(d *goTargetDecision) *goTargetDecision {
+		d.ConfigDrifted = effectiveTarget.PackagePath != target.PackagePath
+
+		return d
+	}
+
 	if info.ModulePath == "" {
-		return newUnknownDecision(effectiveTarget, "ModulePath が空です")
+		return markDrift(newUnknownDecision(effectiveTarget, "ModulePath が空です"))
 	}
 
 	if info.InstalledVersion == "" || info.InstalledVersion == selfupdate.DevelVersion {
-		return newUnknownDecision(effectiveTarget, "InstalledVersion が比較不能です")
+		return markDrift(newUnknownDecision(effectiveTarget, "InstalledVersion が比較不能です"))
 	}
 
 	latest, ok := resolvedByPkg[info.PackagePath]
@@ -703,11 +737,11 @@ func (g *GoUpdater) planLatestGoTarget(ctx context.Context, target parsedGoTarge
 	}
 
 	if latest.Err != nil {
-		return newUnknownDecision(effectiveTarget, fmt.Sprintf("latest version の取得に失敗しました: %v", latest.Err))
+		return markDrift(newUnknownDecision(effectiveTarget, fmt.Sprintf("latest version の取得に失敗しました: %v", latest.Err)))
 	}
 
 	if latest.Version == "" {
-		return newUnknownDecision(effectiveTarget, "latest version が空です")
+		return markDrift(newUnknownDecision(effectiveTarget, "latest version が空です"))
 	}
 
 	if latest.PackagePath != "" {
@@ -716,7 +750,7 @@ func (g *GoUpdater) planLatestGoTarget(ctx context.Context, target parsedGoTarge
 	}
 
 	if info.InstalledVersion == latest.Version && info.ModulePath == latest.ModulePath {
-		return newLatestSkipDecision(effectiveTarget, info, latest.Version)
+		return markDrift(newLatestSkipDecision(effectiveTarget, info, latest.Version))
 	}
 
 	decision := newUpdateDecision(effectiveTarget, info, latest.Version)
@@ -724,7 +758,7 @@ func (g *GoUpdater) planLatestGoTarget(ctx context.Context, target parsedGoTarge
 		decision.Reason = fmt.Sprintf("メジャーバージョンアップがあります (%s -> %s)", info.ModulePath, latest.ModulePath)
 	}
 
-	return decision
+	return markDrift(decision)
 }
 
 func (g *GoUpdater) discoverInstalledGoBinaries(ctx context.Context) (*DiscoverResult, string, error) {

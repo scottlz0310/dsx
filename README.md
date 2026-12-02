@@ -289,7 +289,7 @@ Bun updater は Homebrew / Scoop による本体更新との競合を避ける�
 
 Go updater は `go.targets` のうち `@latest` 対象について、インストール済みバイナリの module 情報と `go list -m -json <module>@latest` を best-effort で比較します。
 すでに最新版の Go ツールは `go install` をスキップし、判定不能なツールや固定バージョン target は従来通り安全側で `go install` を実行します。
-既定（`allow_major: true`）では Go Modules の Semantic Import Versioning（`/v2`, `/v3` 等）に従う後継メジャーバージョンの安定版も自動探索し、新しいメジャーバージョンがあれば実行時に最新メジャーのパスへ解決して更新します（`sys update` 自体は `config.yaml` を書き換えません）。手動で新メジャーを導入済みの場合でも旧メジャーへのダウングレードは行わず、設定ファイル側のパスを最新化したい場合は `dsx sys discover --apply` で `@latest` エントリを置換できます。メジャーバージョンアップを抑止したい場合は `sys.managers.go.allow_major: false` を指定します（`dsx config validate` で型や未知キーを検証できます）。
+既定（`allow_major: true`）では Go Modules の Semantic Import Versioning（`/v2`, `/v3` 等）に従う後継メジャーバージョンの安定版も自動探索し、新しいメジャーバージョンがあれば実行時に最新メジャーのパスへ解決して更新します（`sys update` 自体は `config.yaml` を書き換えません）。手動で新メジャーを導入済みの場合でも旧メジャーへのダウングレードは行わず、更新成功後や最新スキップ時に `config.yaml` の `go.targets` とメジャーバージョンの乖離がある場合は `dsx sys discover --apply` の実行を案内します。メジャーバージョンアップを抑止したい場合は `sys.managers.go.allow_major: false` を指定します（`dsx config validate` で型や未知キーを検証できます）。
 
 ```yaml
 sys:

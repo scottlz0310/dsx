@@ -1,8 +1,10 @@
 package updater
 
 import (
+	"archive/zip"
 	"context"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -242,52 +244,274 @@ func TestIsStableVersionForMajor(t *testing.T) {
 	}
 }
 
-func TestVerifyGoMainPackageInDir(t *testing.T) {
-	rootDir := t.TempDir()
-	cmdDir := filepath.Join(rootDir, "cmd", "tool")
-	libDir := filepath.Join(rootDir, "pkg", "lib")
-	taggedDir := filepath.Join(rootDir, "cmd", "tagged")
+// writeLocalProxyModule は GOPROXY=file:///... 用の最小モジュールファイル群を生成します。
+func writeLocalProxyModule(t *testing.T, proxyRoot, modulePath, version, goMod string, files map[string]string) {
+	t.Helper()
 
-	require.NoError(t, os.MkdirAll(cmdDir, 0o755))
-	require.NoError(t, os.MkdirAll(libDir, 0o755))
-	require.NoError(t, os.MkdirAll(taggedDir, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(rootDir, "go.mod"), []byte("module example.com/acme/tool/v3\n\ngo 1.24\n"), 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(cmdDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(libDir, "lib.go"), []byte("package lib\n"), 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(taggedDir, "main.go"), []byte("//go:build !specialreview\n\npackage main\nfunc main() {}\n"), 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(taggedDir, "lib.go"), []byte("//go:build specialreview\n\npackage lib\n"), 0o600))
+	vDir := filepath.Join(proxyRoot, filepath.FromSlash(modulePath), "@v")
+	require.NoError(t, os.MkdirAll(vDir, 0o755))
+
+	listPath := filepath.Join(vDir, "list")
+
+	existing, readErr := os.ReadFile(listPath)
+	if readErr != nil && !os.IsNotExist(readErr) {
+		require.NoError(t, readErr)
+	}
+
+	require.NoError(t, os.WriteFile(listPath, append(existing, []byte(version+"\n")...), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(vDir, version+".info"), []byte(`{"Version":"`+version+`","Time":"2026-12-01T00:00:00Z"}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(vDir, version+".mod"), []byte(goMod), 0o600))
+
+	zipPath := filepath.Join(vDir, version+".zip")
+	zf, err := os.Create(zipPath)
+	require.NoError(t, err)
+
+	zw := zip.NewWriter(zf)
+	prefix := modulePath + "@" + version + "/"
+
+	modWriter, err := zw.Create(prefix + "go.mod")
+	require.NoError(t, err)
+	_, err = modWriter.Write([]byte(goMod))
+	require.NoError(t, err)
+
+	for relPath, content := range files {
+		fw, createErr := zw.Create(prefix + relPath)
+		require.NoError(t, createErr)
+
+		_, writeErr := fw.Write([]byte(content))
+		require.NoError(t, writeErr)
+	}
+
+	require.NoError(t, zw.Close())
+	require.NoError(t, zf.Close())
+}
+
+func fileProxyURL(dir string) string {
+	slash := filepath.ToSlash(dir)
+	if slash != "" && slash[0] != '/' {
+		slash = "/" + slash
+	}
+
+	return (&url.URL{Scheme: "file", Path: slash}).String()
+}
+
+func TestDefaultVerifyMajorPackage_LocalProxy(t *testing.T) {
+	proxyRoot := t.TempDir()
+	modCache := t.TempDir()
+	t.Setenv("GOPROXY", fileProxyURL(proxyRoot))
+	t.Setenv("GOSUMDB", "off")
+	t.Setenv("GOMODCACHE", modCache)
+	t.Setenv("GOFLAGS", "")
+
+	// 1. 通常の main パッケージ（有効）
+	writeLocalProxyModule(t, proxyRoot, "example.com/acme/oktool/v3", "v3.0.0",
+		"module example.com/acme/oktool/v3\n\ngo 1.24\n",
+		map[string]string{
+			"cmd/oktool/main.go": "package main\nfunc main() {}\n",
+			"pkg/lib/lib.go":     "package lib\n",
+		},
+	)
+
+	// 2. replace ディレクティブ付き go.mod（go install pkg@version が拒否するため無効）
+	writeLocalProxyModule(t, proxyRoot, "example.com/acme/replacetool/v2", "v2.1.0",
+		"module example.com/acme/replacetool/v2\n\ngo 1.24\n",
+		map[string]string{
+			"cmd/replacetool/main.go": "package main\nfunc main() {}\n",
+		},
+	)
+	writeLocalProxyModule(t, proxyRoot, "example.com/acme/replacetool/v3", "v3.0.0",
+		"module example.com/acme/replacetool/v3\n\ngo 1.24\n\nreplace example.com/foo => ./local\n",
+		map[string]string{
+			"cmd/replacetool/main.go": "package main\nfunc main() {}\n",
+		},
+	)
+
+	// 3. GOFLAGS のビルドタグで main / lib が切り替わるモジュール
+	writeLocalProxyModule(t, proxyRoot, "example.com/acme/taggedtool/v3", "v3.0.0",
+		"module example.com/acme/taggedtool/v3\n\ngo 1.24\n",
+		map[string]string{
+			"cmd/taggedtool/main.go": "//go:build !specialreview\n\npackage main\nfunc main() {}\n",
+			"cmd/taggedtool/lib.go":  "//go:build specialreview\n\npackage lib\n",
+		},
+	)
 
 	ctx := context.Background()
 
-	ok, err := verifyGoMainPackageInDir(ctx, rootDir, "/cmd/tool")
+	ok, err := defaultVerifyMajorPackage(ctx, "example.com/acme/oktool/v3", "example.com/acme/oktool/v3/cmd/oktool", "v3.0.0")
 	require.NoError(t, err)
-	assert.True(t, ok, "main パッケージは有効")
+	assert.True(t, ok, "通常の main パッケージは有効")
 
-	ok, err = verifyGoMainPackageInDir(ctx, rootDir, "/pkg/lib")
+	ok, err = defaultVerifyMajorPackage(ctx, "example.com/acme/oktool/v3", "example.com/acme/oktool/v3/pkg/lib", "v3.0.0")
 	require.NoError(t, err)
 	assert.False(t, ok, "ライブラリパッケージは無効")
 
-	ok, err = verifyGoMainPackageInDir(ctx, rootDir, "/cmd/missing")
+	ok, err = defaultVerifyMajorPackage(ctx, "example.com/acme/replacetool/v3", "example.com/acme/replacetool/v3/cmd/replacetool", "v3.0.0")
 	require.NoError(t, err)
-	assert.False(t, ok, "存在しないサブパスは無効")
+	assert.False(t, ok, "replace ディレクティブ付きモジュールは go install で拒否されるため無効")
 
-	ok, err = verifyGoMainPackageInDir(ctx, rootDir, "")
+	// replace 付き v3 は除外され、現行メジャー v2.1.0 の更新へ進むことを確認
+	g := newTestGoUpdater(
+		[]string{"example.com/acme/replacetool/v2/cmd/replacetool@latest"},
+		[]GoBinaryInfo{{
+			PackagePath:      "example.com/acme/replacetool/v2/cmd/replacetool",
+			ModulePath:       "example.com/acme/replacetool/v2",
+			InstalledVersion: "v2.0.0",
+		}},
+	)
+	g.latestModuleVersion = func(_ context.Context, modulePath string) (string, error) {
+		switch modulePath {
+		case "example.com/acme/replacetool/v2":
+			return "v2.1.0", nil
+		case "example.com/acme/replacetool/v3":
+			return "v3.0.0", nil
+		default:
+			return "", errors.New("not found")
+		}
+	}
+
+	var installed []string
+
+	g.installGoTarget = func(_ context.Context, target string) error {
+		installed = append(installed, target)
+
+		return nil
+	}
+
+	res, err := g.Update(ctx, UpdateOptions{})
 	require.NoError(t, err)
-	assert.False(t, ok, "ルートに Go ファイルが無い場合は無効")
+	assert.Equal(t, 1, res.UpdatedCount)
+	assert.Equal(t, []string{"example.com/acme/replacetool/v2/cmd/replacetool@latest"}, installed)
+	assert.Equal(t, []PackageInfo{{Name: "replacetool", CurrentVersion: "v2.0.0", NewVersion: "v2.1.0"}}, res.Packages)
 
-	// タグなしでは package main として有効
-	t.Setenv("GOFLAGS", "")
-
-	ok, err = verifyGoMainPackageInDir(ctx, rootDir, "/cmd/tagged")
+	// ビルドタグの反映確認
+	ok, err = defaultVerifyMajorPackage(ctx, "example.com/acme/taggedtool/v3", "example.com/acme/taggedtool/v3/cmd/taggedtool", "v3.0.0")
 	require.NoError(t, err)
 	assert.True(t, ok, "タグなしでは main パッケージ")
 
-	// GOFLAGS=-tags=specialreview では package lib になるため無効
 	t.Setenv("GOFLAGS", "-tags=specialreview")
 
-	ok, err = verifyGoMainPackageInDir(ctx, rootDir, "/cmd/tagged")
+	ok, err = defaultVerifyMajorPackage(ctx, "example.com/acme/taggedtool/v3", "example.com/acme/taggedtool/v3/cmd/taggedtool", "v3.0.0")
 	require.NoError(t, err)
 	assert.False(t, ok, "GOFLAGS=-tags=specialreview のビルド条件を反映して無効")
+}
+
+func TestGoUpdater_ConfigDriftHintMessage(t *testing.T) {
+	tests := []struct {
+		name           string
+		targets        []string
+		detected       []GoBinaryInfo
+		latestVersions map[string]string
+		validMajor     map[string]bool
+		installErr     error
+		dryRun         bool
+		wantHint       bool
+	}{
+		{
+			name:    "メジャーアップ更新成功後に discover --apply 案内を表示する",
+			targets: []string{"github.com/scottlz0310/mcp-docker/v2/cmd/mcp-docker@latest"},
+			detected: []GoBinaryInfo{{
+				PackagePath:      "github.com/scottlz0310/mcp-docker/v2/cmd/mcp-docker",
+				ModulePath:       "github.com/scottlz0310/mcp-docker/v2",
+				InstalledVersion: "v2.46.0",
+			}},
+			latestVersions: map[string]string{
+				"github.com/scottlz0310/mcp-docker/v2": "v2.46.0",
+				"github.com/scottlz0310/mcp-docker/v3": "v3.0.0",
+			},
+			validMajor: map[string]bool{
+				"github.com/scottlz0310/mcp-docker/v3/cmd/mcp-docker@v3.0.0": true,
+			},
+			wantHint: true,
+		},
+		{
+			name:    "メジャーアップ更新が失敗した場合は案内を表示しない",
+			targets: []string{"github.com/scottlz0310/mcp-docker/v2/cmd/mcp-docker@latest"},
+			detected: []GoBinaryInfo{{
+				PackagePath:      "github.com/scottlz0310/mcp-docker/v2/cmd/mcp-docker",
+				ModulePath:       "github.com/scottlz0310/mcp-docker/v2",
+				InstalledVersion: "v2.46.0",
+			}},
+			latestVersions: map[string]string{
+				"github.com/scottlz0310/mcp-docker/v2": "v2.46.0",
+				"github.com/scottlz0310/mcp-docker/v3": "v3.0.0",
+			},
+			validMajor: map[string]bool{
+				"github.com/scottlz0310/mcp-docker/v3/cmd/mcp-docker@v3.0.0": true,
+			},
+			installErr: errors.New("install failed"),
+			wantHint:   false,
+		},
+		{
+			name:    "既に新メジャー導入済みで config.yaml が旧メジャーのままならスキップ時も案内を表示する",
+			targets: []string{"github.com/scottlz0310/mcp-docker/v2/cmd/mcp-docker@latest"},
+			detected: []GoBinaryInfo{{
+				PackagePath:      "github.com/scottlz0310/mcp-docker/v3/cmd/mcp-docker",
+				ModulePath:       "github.com/scottlz0310/mcp-docker/v3",
+				InstalledVersion: "v3.0.0",
+			}},
+			latestVersions: map[string]string{
+				"github.com/scottlz0310/mcp-docker/v3": "v3.0.0",
+			},
+			wantHint: true,
+		},
+		{
+			name:    "DryRun でも既に手動導入済みで乖離があれば案内を表示する",
+			targets: []string{"github.com/scottlz0310/mcp-docker/v2/cmd/mcp-docker@latest"},
+			detected: []GoBinaryInfo{{
+				PackagePath:      "github.com/scottlz0310/mcp-docker/v3/cmd/mcp-docker",
+				ModulePath:       "github.com/scottlz0310/mcp-docker/v3",
+				InstalledVersion: "v3.0.0",
+			}},
+			latestVersions: map[string]string{
+				"github.com/scottlz0310/mcp-docker/v3": "v3.0.0",
+			},
+			dryRun:   true,
+			wantHint: true,
+		},
+		{
+			name:    "同一メジャー内の通常更新では案内を表示しない",
+			targets: []string{"github.com/scottlz0310/mcp-docker/v3/cmd/mcp-docker@latest"},
+			detected: []GoBinaryInfo{{
+				PackagePath:      "github.com/scottlz0310/mcp-docker/v3/cmd/mcp-docker",
+				ModulePath:       "github.com/scottlz0310/mcp-docker/v3",
+				InstalledVersion: "v3.0.0",
+			}},
+			latestVersions: map[string]string{
+				"github.com/scottlz0310/mcp-docker/v3": "v3.1.0",
+			},
+			wantHint: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := newTestGoUpdater(tt.targets, tt.detected)
+			g.latestModuleVersion = func(_ context.Context, modulePath string) (string, error) {
+				if v, ok := tt.latestVersions[modulePath]; ok {
+					return v, nil
+				}
+
+				return "", errors.New("not found")
+			}
+
+			g.verifyMajorPackage = func(_ context.Context, _, packagePath, version string) (bool, error) {
+				return tt.validMajor[packagePath+"@"+version], nil
+			}
+
+			g.installGoTarget = func(_ context.Context, _ string) error {
+				return tt.installErr
+			}
+
+			res, err := g.Update(context.Background(), UpdateOptions{DryRun: tt.dryRun})
+			require.NoError(t, err)
+
+			if tt.wantHint {
+				assert.Contains(t, res.Message, "dsx sys discover --apply")
+			} else {
+				assert.NotContains(t, res.Message, "dsx sys discover --apply")
+			}
+		})
+	}
 }
 
 func TestGoUpdater_MajorVersionUpgrade(t *testing.T) {
