@@ -4,8 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"go/build"
-	"path/filepath"
+	"os/exec"
 	"strconv"
 	"strings"
 )
@@ -232,18 +231,31 @@ func defaultVerifyMajorPackage(ctx context.Context, modulePath, packagePath, ver
 		return false, nil
 	}
 
-	return verifyGoMainPackageInDir(payload.Dir, subPath), nil
+	return verifyGoMainPackageInDir(ctx, payload.Dir, subPath)
 }
 
-// verifyGoMainPackageInDir は展開済みモジュールディレクトリ内の subPath に
-// 現在の環境でビルド可能な package main が存在するかを判定します。
-func verifyGoMainPackageInDir(moduleDir, subPath string) bool {
-	pkgDir := moduleDir
+// verifyGoMainPackageInDir は展開済みモジュールディレクトリ内で実際の go list を実行し、
+// 現在の Go 環境・ビルド条件（GOFLAGS / GOOS / GOARCH 等）でビルド可能な package main が存在するかを判定します。
+func verifyGoMainPackageInDir(ctx context.Context, moduleDir, subPath string) (bool, error) {
+	relPkg := "."
 	if subPath != "" {
-		pkgDir = filepath.Join(moduleDir, filepath.FromSlash(strings.TrimPrefix(subPath, "/")))
+		relPkg = "." + subPath
 	}
 
-	buildPkg, err := build.Default.ImportDir(pkgDir, 0)
+	env := append(localeCEnv(), "GOWORK=off")
 
-	return err == nil && buildPkg.Name == "main"
+	cmd := exec.CommandContext(ctx, "go", "list", "-f", "{{.Name}}", relPkg)
+	cmd.Dir = moduleDir
+	cmd.Env = env
+
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, ctxErr
+		}
+
+		return false, nil
+	}
+
+	return strings.TrimSpace(string(output)) == "main", nil
 }

@@ -311,7 +311,11 @@ func (idx *goBinaryIndex) find(packagePath string) (*GoBinaryInfo, bool) {
 	var matched *GoBinaryInfo
 
 	for _, info := range idx.detected {
-		if _, _, ok := MatchGoBinaryMajorTarget(info, packagePath); !ok {
+		detectedMajor, targetMajor, ok := MatchGoBinaryMajorTarget(info, packagePath)
+		// SIV フォールバック照合は、検出済みバイナリのメジャーが設定上のメジャーより新しい場合のみ行う。
+		// これにより、(1) 設定で明示した新メジャー（例: tool/v3@latest）が旧メジャー（v2）に上書きされないこと、
+		// (2) v1 モジュール直下の通常サブディレクトリ /v2/... への誤一致を防ぐこと、を両立する。
+		if !ok || detectedMajor <= targetMajor {
 			continue
 		}
 

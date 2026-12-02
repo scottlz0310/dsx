@@ -246,16 +246,48 @@ func TestVerifyGoMainPackageInDir(t *testing.T) {
 	rootDir := t.TempDir()
 	cmdDir := filepath.Join(rootDir, "cmd", "tool")
 	libDir := filepath.Join(rootDir, "pkg", "lib")
+	taggedDir := filepath.Join(rootDir, "cmd", "tagged")
 
 	require.NoError(t, os.MkdirAll(cmdDir, 0o755))
 	require.NoError(t, os.MkdirAll(libDir, 0o755))
+	require.NoError(t, os.MkdirAll(taggedDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(rootDir, "go.mod"), []byte("module example.com/acme/tool/v3\n\ngo 1.24\n"), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(cmdDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(libDir, "lib.go"), []byte("package lib\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(taggedDir, "main.go"), []byte("//go:build !specialreview\n\npackage main\nfunc main() {}\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(taggedDir, "lib.go"), []byte("//go:build specialreview\n\npackage lib\n"), 0o600))
 
-	assert.True(t, verifyGoMainPackageInDir(rootDir, "/cmd/tool"), "main パッケージは有効")
-	assert.False(t, verifyGoMainPackageInDir(rootDir, "/pkg/lib"), "ライブラリパッケージは無効")
-	assert.False(t, verifyGoMainPackageInDir(rootDir, "/cmd/missing"), "存在しないサブパスは無効")
-	assert.False(t, verifyGoMainPackageInDir(rootDir, ""), "ルートに Go ファイルが無い場合は無効")
+	ctx := context.Background()
+
+	ok, err := verifyGoMainPackageInDir(ctx, rootDir, "/cmd/tool")
+	require.NoError(t, err)
+	assert.True(t, ok, "main パッケージは有効")
+
+	ok, err = verifyGoMainPackageInDir(ctx, rootDir, "/pkg/lib")
+	require.NoError(t, err)
+	assert.False(t, ok, "ライブラリパッケージは無効")
+
+	ok, err = verifyGoMainPackageInDir(ctx, rootDir, "/cmd/missing")
+	require.NoError(t, err)
+	assert.False(t, ok, "存在しないサブパスは無効")
+
+	ok, err = verifyGoMainPackageInDir(ctx, rootDir, "")
+	require.NoError(t, err)
+	assert.False(t, ok, "ルートに Go ファイルが無い場合は無効")
+
+	// タグなしでは package main として有効
+	t.Setenv("GOFLAGS", "")
+
+	ok, err = verifyGoMainPackageInDir(ctx, rootDir, "/cmd/tagged")
+	require.NoError(t, err)
+	assert.True(t, ok, "タグなしでは main パッケージ")
+
+	// GOFLAGS=-tags=specialreview では package lib になるため無効
+	t.Setenv("GOFLAGS", "-tags=specialreview")
+
+	ok, err = verifyGoMainPackageInDir(ctx, rootDir, "/cmd/tagged")
+	require.NoError(t, err)
+	assert.False(t, ok, "GOFLAGS=-tags=specialreview のビルド条件を反映して無効")
 }
 
 func TestGoUpdater_MajorVersionUpgrade(t *testing.T) {
@@ -457,6 +489,42 @@ func TestGoUpdater_MajorVersionUpgrade(t *testing.T) {
 			wantCurrentVersion: []string{"v3.0.0"},
 			wantNewVersions:    []string{"v3.1.0"},
 			wantPackageNames:   []string{"mcp-docker"},
+		},
+		{
+			name:    "allow_major=false でも設定で明示した新メジャー v3 は旧 v2 導入済みでスキップせず更新対象にする",
+			targets: []string{"example.com/acme/tool/v3@latest"},
+			cfg: config.ManagerConfig{
+				config.GoConfigKeyAllowMajor: false,
+			},
+			detected: []GoBinaryInfo{{
+				PackagePath:      "example.com/acme/tool/v2",
+				ModulePath:       "example.com/acme/tool/v2",
+				InstalledVersion: "v2.1.0",
+			}},
+			latestVersions: map[string]string{
+				"example.com/acme/tool/v2": "v2.1.0",
+				"example.com/acme/tool/v3": "v3.0.0",
+			},
+			wantUpdates:      1,
+			wantInstalled:    []string{"example.com/acme/tool/v3@latest"},
+			wantNewVersions:  []string{"@latest"},
+			wantPackageNames: []string{"tool"},
+		},
+		{
+			name:    "v1 モジュール直下の通常ディレクトリ /v2/cmd/cli を設定した場合、v1 の cmd/cli と誤一致しない",
+			targets: []string{"example.com/acme/tool/v2/cmd/cli@latest"},
+			detected: []GoBinaryInfo{{
+				PackagePath:      "example.com/acme/tool/cmd/cli",
+				ModulePath:       "example.com/acme/tool",
+				InstalledVersion: "v1.0.0",
+			}},
+			latestVersions: map[string]string{
+				"example.com/acme/tool": "v1.0.0",
+			},
+			wantUpdates:      1,
+			wantInstalled:    []string{"example.com/acme/tool/v2/cmd/cli@latest"},
+			wantNewVersions:  []string{"@latest"},
+			wantPackageNames: []string{"cli"},
 		},
 		{
 			name:    "サブディレクトリに /v2 を含む別コマンドには誤一致しない",
