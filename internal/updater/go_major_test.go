@@ -301,7 +301,7 @@ func TestDefaultVerifyMajorPackage_LocalProxy(t *testing.T) {
 	t.Setenv("GOPROXY", fileProxyURL(proxyRoot))
 	t.Setenv("GOSUMDB", "off")
 	t.Setenv("GOMODCACHE", modCache)
-	t.Setenv("GOFLAGS", "")
+	t.Setenv("GOFLAGS", "-modcacherw")
 
 	// 1. 通常の main パッケージ（有効）
 	writeLocalProxyModule(t, proxyRoot, "example.com/acme/oktool/v3", "v3.0.0",
@@ -388,7 +388,7 @@ func TestDefaultVerifyMajorPackage_LocalProxy(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, ok, "タグなしでは main パッケージ")
 
-	t.Setenv("GOFLAGS", "-tags=specialreview")
+	t.Setenv("GOFLAGS", "-modcacherw -tags=specialreview")
 
 	ok, err = defaultVerifyMajorPackage(ctx, "example.com/acme/taggedtool/v3", "example.com/acme/taggedtool/v3/cmd/taggedtool", "v3.0.0")
 	require.NoError(t, err)
