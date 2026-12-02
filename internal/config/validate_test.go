@@ -280,6 +280,58 @@ func TestValidate(t *testing.T) {
 			}(),
 			wantWarningSubstrs: []string{"sys.managers.cargo.git_update", "未知"},
 		},
+		{
+			name: "sys.managers.go の正常設定（targets と allow_major）",
+			cfg: func() *Config {
+				c := newValidConfig(existingDir)
+				c.Sys.Managers["go"] = ManagerConfig{
+					"targets":     []interface{}{"github.com/scottlz0310/mcp-docker/v3/cmd/mcp-docker@latest"},
+					"allow_major": false,
+				}
+
+				return c
+			}(),
+		},
+		{
+			name: "sys.managers.go.allow_major が真偽値以外ならエラー",
+			cfg: func() *Config {
+				c := newValidConfig(existingDir)
+				c.Sys.Managers["go"] = ManagerConfig{"allow_major": "false"}
+
+				return c
+			}(),
+			wantErrorSubstrs: []string{"sys.managers.go.allow_major", "真偽値"},
+		},
+		{
+			name: "sys.managers.go.targets がリスト以外ならエラー",
+			cfg: func() *Config {
+				c := newValidConfig(existingDir)
+				c.Sys.Managers["go"] = ManagerConfig{"targets": "github.com/foo/bar@latest"}
+
+				return c
+			}(),
+			wantErrorSubstrs: []string{"sys.managers.go.targets", "文字列のリスト"},
+		},
+		{
+			name: "sys.managers.go.targets に文字列以外の要素があればエラー",
+			cfg: func() *Config {
+				c := newValidConfig(existingDir)
+				c.Sys.Managers["go"] = ManagerConfig{"targets": []interface{}{"github.com/foo/bar@latest", 123}}
+
+				return c
+			}(),
+			wantErrorSubstrs: []string{"sys.managers.go.targets", "不正な要素型"},
+		},
+		{
+			name: "sys.managers.go に未知キーがあると警告",
+			cfg: func() *Config {
+				c := newValidConfig(existingDir)
+				c.Sys.Managers["go"] = ManagerConfig{"major_upgrade": true}
+
+				return c
+			}(),
+			wantWarningSubstrs: []string{"sys.managers.go.major_upgrade", "未知"},
+		},
 	}
 
 	for _, tc := range testCases {

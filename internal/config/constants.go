@@ -26,4 +26,10 @@ const (
 	CargoConfigKeyGit = "git"
 	// CargoConfigKeyLocked は sys.managers.cargo で --locked 付与を有効/無効にする設定キーです。
 	CargoConfigKeyLocked = "locked"
+	// SysManagerGo は go マネージャの設定キー名です。
+	SysManagerGo = "go"
+	// GoConfigKeyTargets は sys.managers.go で更新対象パッケージ一覧を指定する設定キーです。
+	GoConfigKeyTargets = "targets"
+	// GoConfigKeyAllowMajor は sys.managers.go でメジャーバージョンアップ（/v2, /v3 等）の自動追従を有効/無効にする設定キーです。
+	GoConfigKeyAllowMajor = "allow_major"
 )

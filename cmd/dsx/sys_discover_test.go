@@ -333,17 +333,20 @@ func TestMergeGoTargets(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name        string
-		existing    []string
-		detected    []updater.GoBinaryInfo
-		wantToAdd   []string
-		wantSkipped int
+		name         string
+		existing     []string
+		detected     []updater.GoBinaryInfo
+		wantToAdd    []string
+		wantReplaced []goTargetReplacement
+		wantMerged   []string
+		wantSkipped  int
 	}{
 		{
 			name:        "既存なし・検出なし",
 			existing:    nil,
 			detected:    nil,
 			wantToAdd:   nil,
+			wantMerged:  nil,
 			wantSkipped: 0,
 		},
 		{
@@ -354,6 +357,7 @@ func TestMergeGoTargets(t *testing.T) {
 				{PackagePath: "github.com/go-delve/delve/cmd/dlv"},
 			},
 			wantToAdd:   []string{"golang.org/x/tools/gopls@latest", "github.com/go-delve/delve/cmd/dlv@latest"},
+			wantMerged:  []string{"golang.org/x/tools/gopls@latest", "github.com/go-delve/delve/cmd/dlv@latest"},
 			wantSkipped: 0,
 		},
 		{
@@ -363,6 +367,7 @@ func TestMergeGoTargets(t *testing.T) {
 				{PackagePath: "golang.org/x/tools/gopls"},
 			},
 			wantToAdd:   []string{"golang.org/x/tools/gopls@latest"},
+			wantMerged:  []string{"github.com/fatih/gomodifytags@latest", "golang.org/x/tools/gopls@latest"},
 			wantSkipped: 0,
 		},
 		{
@@ -372,6 +377,7 @@ func TestMergeGoTargets(t *testing.T) {
 				{PackagePath: "golang.org/x/tools/gopls"},
 			},
 			wantToAdd:   nil,
+			wantMerged:  []string{"golang.org/x/tools/gopls@latest"},
 			wantSkipped: 1,
 		},
 		{
@@ -381,7 +387,64 @@ func TestMergeGoTargets(t *testing.T) {
 				{PackagePath: "golang.org/x/tools/gopls"},
 			},
 			wantToAdd:   nil,
+			wantMerged:  []string{"golang.org/x/tools/gopls@v0.16.0"},
 			wantSkipped: 1,
+		},
+		{
+			name:     "既存が v2@latest・検出が v3 → 新メジャーへ置換",
+			existing: []string{"github.com/scottlz0310/mcp-docker/v2/cmd/mcp-docker@latest"},
+			detected: []updater.GoBinaryInfo{
+				{
+					ModulePath:  "github.com/scottlz0310/mcp-docker/v3",
+					PackagePath: "github.com/scottlz0310/mcp-docker/v3/cmd/mcp-docker",
+				},
+			},
+			wantToAdd: nil,
+			wantReplaced: []goTargetReplacement{{
+				Old: "github.com/scottlz0310/mcp-docker/v2/cmd/mcp-docker@latest",
+				New: "github.com/scottlz0310/mcp-docker/v3/cmd/mcp-docker@latest",
+			}},
+			wantMerged:  []string{"github.com/scottlz0310/mcp-docker/v3/cmd/mcp-docker@latest"},
+			wantSkipped: 0,
+		},
+		{
+			name:     "既存が v3@latest・検出が v2 → 既存の方が新しいためダウングレード置換せず skip",
+			existing: []string{"github.com/scottlz0310/mcp-docker/v3/cmd/mcp-docker@latest"},
+			detected: []updater.GoBinaryInfo{
+				{
+					ModulePath:  "github.com/scottlz0310/mcp-docker/v2",
+					PackagePath: "github.com/scottlz0310/mcp-docker/v2/cmd/mcp-docker",
+				},
+			},
+			wantToAdd:   nil,
+			wantMerged:  []string{"github.com/scottlz0310/mcp-docker/v3/cmd/mcp-docker@latest"},
+			wantSkipped: 1,
+		},
+		{
+			name:     "既存が固定バージョン v2@v2.46.0・検出が v3 → 固定バージョン保護で skip",
+			existing: []string{"github.com/scottlz0310/mcp-docker/v2/cmd/mcp-docker@v2.46.0"},
+			detected: []updater.GoBinaryInfo{
+				{
+					ModulePath:  "github.com/scottlz0310/mcp-docker/v3",
+					PackagePath: "github.com/scottlz0310/mcp-docker/v3/cmd/mcp-docker",
+				},
+			},
+			wantToAdd:   nil,
+			wantMerged:  []string{"github.com/scottlz0310/mcp-docker/v2/cmd/mcp-docker@v2.46.0"},
+			wantSkipped: 1,
+		},
+		{
+			name:     "通常サブディレクトリ /cmd/v2/cli は /cmd/cli と別コマンド扱いで置換せず追加",
+			existing: []string{"example.com/acme/tool/cmd/cli@latest"},
+			detected: []updater.GoBinaryInfo{
+				{
+					ModulePath:  "example.com/acme/tool",
+					PackagePath: "example.com/acme/tool/cmd/v2/cli",
+				},
+			},
+			wantToAdd:   []string{"example.com/acme/tool/cmd/v2/cli@latest"},
+			wantMerged:  []string{"example.com/acme/tool/cmd/cli@latest", "example.com/acme/tool/cmd/v2/cli@latest"},
+			wantSkipped: 0,
 		},
 		{
 			name:     "部分重複",
@@ -391,6 +454,7 @@ func TestMergeGoTargets(t *testing.T) {
 				{PackagePath: "github.com/go-delve/delve/cmd/dlv"},
 			},
 			wantToAdd:   []string{"github.com/go-delve/delve/cmd/dlv@latest"},
+			wantMerged:  []string{"golang.org/x/tools/gopls@latest", "github.com/go-delve/delve/cmd/dlv@latest"},
 			wantSkipped: 1,
 		},
 		{
@@ -400,6 +464,7 @@ func TestMergeGoTargets(t *testing.T) {
 				{PackagePath: ""},
 			},
 			wantToAdd:   nil,
+			wantMerged:  nil,
 			wantSkipped: 0,
 		},
 		{
@@ -410,6 +475,7 @@ func TestMergeGoTargets(t *testing.T) {
 				{PackagePath: "golang.org/x/tools/gopls"},
 			},
 			wantToAdd:   []string{"golang.org/x/tools/gopls@latest"},
+			wantMerged:  []string{"golang.org/x/tools/gopls@latest"},
 			wantSkipped: 1,
 		},
 	}
@@ -419,19 +485,39 @@ func TestMergeGoTargets(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			gotToAdd, gotSkipped := mergeGoTargets(tc.existing, tc.detected)
+			got := mergeGoTargets(tc.existing, tc.detected)
 
-			if gotSkipped != tc.wantSkipped {
-				t.Fatalf("skippedCount = %d, want %d", gotSkipped, tc.wantSkipped)
+			if got.SkippedCount != tc.wantSkipped {
+				t.Fatalf("skippedCount = %d, want %d", got.SkippedCount, tc.wantSkipped)
 			}
 
-			if len(gotToAdd) != len(tc.wantToAdd) {
-				t.Fatalf("toAdd len = %d, want %d (got=%v, want=%v)", len(gotToAdd), len(tc.wantToAdd), gotToAdd, tc.wantToAdd)
+			if len(got.Added) != len(tc.wantToAdd) {
+				t.Fatalf("toAdd len = %d, want %d (got=%v, want=%v)", len(got.Added), len(tc.wantToAdd), got.Added, tc.wantToAdd)
 			}
 
-			for i := range gotToAdd {
-				if gotToAdd[i] != tc.wantToAdd[i] {
-					t.Fatalf("toAdd[%d] = %q, want %q", i, gotToAdd[i], tc.wantToAdd[i])
+			for i := range got.Added {
+				if got.Added[i] != tc.wantToAdd[i] {
+					t.Fatalf("toAdd[%d] = %q, want %q", i, got.Added[i], tc.wantToAdd[i])
+				}
+			}
+
+			if len(got.Replaced) != len(tc.wantReplaced) {
+				t.Fatalf("replaced len = %d, want %d (got=%v, want=%v)", len(got.Replaced), len(tc.wantReplaced), got.Replaced, tc.wantReplaced)
+			}
+
+			for i := range got.Replaced {
+				if got.Replaced[i] != tc.wantReplaced[i] {
+					t.Fatalf("replaced[%d] = %+v, want %+v", i, got.Replaced[i], tc.wantReplaced[i])
+				}
+			}
+
+			if len(got.Merged) != len(tc.wantMerged) {
+				t.Fatalf("merged len = %d, want %d (got=%v, want=%v)", len(got.Merged), len(tc.wantMerged), got.Merged, tc.wantMerged)
+			}
+
+			for i := range got.Merged {
+				if got.Merged[i] != tc.wantMerged[i] {
+					t.Fatalf("merged[%d] = %q, want %q", i, got.Merged[i], tc.wantMerged[i])
 				}
 			}
 		})
@@ -440,7 +526,7 @@ func TestMergeGoTargets(t *testing.T) {
 
 func TestPrintGoApplyDryRun_NoAdditions(t *testing.T) {
 	out := captureStdout(t, func() {
-		printGoApplyDryRun(nil, 2, "/home/user/.config/dsx/config.yaml", true)
+		printGoApplyDryRun(&goTargetsMergeResult{SkippedCount: 2}, "/home/user/.config/dsx/config.yaml", true)
 	})
 
 	if !strings.Contains(out, "[dry-run]") {
@@ -463,7 +549,10 @@ func TestPrintGoApplyDryRun_WithAdditions(t *testing.T) {
 	}
 
 	out := captureStdout(t, func() {
-		printGoApplyDryRun(toAdd, 1, "/home/user/.config/dsx/config.yaml", true)
+		printGoApplyDryRun(&goTargetsMergeResult{
+			Added:        toAdd,
+			SkippedCount: 1,
+		}, "/home/user/.config/dsx/config.yaml", true)
 	})
 
 	if !strings.Contains(out, "+ golang.org/x/tools/gopls@latest") {
@@ -479,9 +568,26 @@ func TestPrintGoApplyDryRun_WithAdditions(t *testing.T) {
 	}
 }
 
+func TestPrintGoApplyDryRun_WithReplacements(t *testing.T) {
+	out := captureStdout(t, func() {
+		printGoApplyDryRun(&goTargetsMergeResult{
+			Replaced: []goTargetReplacement{{
+				Old: "github.com/scottlz0310/mcp-docker/v2/cmd/mcp-docker@latest",
+				New: "github.com/scottlz0310/mcp-docker/v3/cmd/mcp-docker@latest",
+			}},
+		}, "/home/user/.config/dsx/config.yaml", true)
+	})
+
+	if !strings.Contains(out, "~ github.com/scottlz0310/mcp-docker/v2/cmd/mcp-docker@latest -> github.com/scottlz0310/mcp-docker/v3/cmd/mcp-docker@latest") {
+		t.Fatalf("置換エントリが含まれていない: %q", out)
+	}
+}
+
 func TestPrintGoApplyDryRun_ConfigNotExist(t *testing.T) {
 	out := captureStdout(t, func() {
-		printGoApplyDryRun([]string{"golang.org/x/tools/gopls@latest"}, 0, "/home/user/.config/dsx/config.yaml", false)
+		printGoApplyDryRun(&goTargetsMergeResult{
+			Added: []string{"golang.org/x/tools/gopls@latest"},
+		}, "/home/user/.config/dsx/config.yaml", false)
 	})
 
 	if !strings.Contains(out, "新規作成") {
@@ -492,7 +598,7 @@ func TestPrintGoApplyDryRun_ConfigNotExist(t *testing.T) {
 func TestPrintGoApplyDryRun_CommentLossWarning(t *testing.T) {
 	// fileExists=true のとき警告が表示される
 	out := captureStdout(t, func() {
-		printGoApplyDryRun(nil, 0, "/home/user/.config/dsx/config.yaml", true)
+		printGoApplyDryRun(&goTargetsMergeResult{}, "/home/user/.config/dsx/config.yaml", true)
 	})
 
 	if !strings.Contains(out, "コメントは書き込み時に保持されません") {
@@ -503,7 +609,7 @@ func TestPrintGoApplyDryRun_CommentLossWarning(t *testing.T) {
 func TestPrintGoApplyDryRun_CommentLossWarningOmittedWhenNewFile(t *testing.T) {
 	// fileExists=false（新規作成）のときは警告を表示しない
 	out := captureStdout(t, func() {
-		printGoApplyDryRun(nil, 0, "/home/user/.config/dsx/config.yaml", false)
+		printGoApplyDryRun(&goTargetsMergeResult{}, "/home/user/.config/dsx/config.yaml", false)
 	})
 
 	if strings.Contains(out, "コメントは書き込み時に保持されません") {

@@ -45,6 +45,16 @@ func TestExtractToolName(t *testing.T) {
 			input:    "gotests",
 			expected: "gotests",
 		},
+		{
+			name:     "末尾がSIVメジャーバージョンv2",
+			input:    "github.com/evilmartians/lefthook/v2@latest",
+			expected: "lefthook",
+		},
+		{
+			name:     "末尾がSIVメジャーバージョンv3でversion指定なし",
+			input:    "github.com/goreleaser/goreleaser/v3",
+			expected: "goreleaser",
+		},
 	}
 
 	for _, tt := range tests {

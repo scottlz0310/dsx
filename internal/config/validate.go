@@ -304,6 +304,64 @@ func validateSysManagers(result *ValidationResult, cfg *Config) {
 	if cargoCfg, ok := cfg.Sys.Managers[SysManagerCargo]; ok {
 		validateCargoManagerConfig(result, cargoCfg)
 	}
+
+	if goCfg, ok := cfg.Sys.Managers[SysManagerGo]; ok {
+		validateGoManagerConfig(result, goCfg)
+	}
+}
+
+func validateGoManagerConfig(result *ValidationResult, goCfg ManagerConfig) {
+	if len(goCfg) == 0 {
+		return
+	}
+
+	keys := make([]string, 0, len(goCfg))
+	for k := range goCfg {
+		keys = append(keys, k)
+	}
+
+	sort.Strings(keys)
+
+	for _, key := range keys {
+		field := fmt.Sprintf("sys.managers.%s.%s", SysManagerGo, key)
+		val := goCfg[key]
+
+		switch key {
+		case GoConfigKeyTargets:
+			switch v := val.(type) {
+			case []string:
+				// ok
+			case []interface{}:
+				for _, item := range v {
+					if _, ok := item.(string); !ok {
+						result.Errors = append(result.Errors, ValidationIssue{
+							Field:   field,
+							Message: fmt.Sprintf("文字列のリストで指定してください（不正な要素型: %T）", item),
+						})
+
+						break
+					}
+				}
+			default:
+				result.Errors = append(result.Errors, ValidationIssue{
+					Field:   field,
+					Message: fmt.Sprintf("文字列のリストで指定してください（指定値: %T）", val),
+				})
+			}
+		case GoConfigKeyAllowMajor:
+			if _, ok := val.(bool); !ok {
+				result.Errors = append(result.Errors, ValidationIssue{
+					Field:   field,
+					Message: fmt.Sprintf("真偽値（true/false）で指定してください（指定値: %T）", val),
+				})
+			}
+		default:
+			result.Warnings = append(result.Warnings, ValidationIssue{
+				Field:   field,
+				Message: "未知の設定項目が指定されています（typoの可能性があります）",
+			})
+		}
+	}
 }
 
 func validateCargoManagerConfig(result *ValidationResult, cargoCfg ManagerConfig) {
