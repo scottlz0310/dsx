@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 	"testing"
 
 	"github.com/scottlz0310/dsx/internal/config"
@@ -246,11 +247,14 @@ func TestGoUpdater_Check(t *testing.T) {
 				{PackagePath: "github.com/foo/cmd/a", ModulePath: "github.com/foo", InstalledVersion: "v1.0.0"},
 				{PackagePath: "github.com/foo/cmd/b", ModulePath: "github.com/foo", InstalledVersion: "v1.0.0"},
 			},
-			latestVersions:    map[string]string{"github.com/foo": "v1.1.0"},
-			wantUpdates:       2,
-			wantPackageNames:  []string{"a", "b"},
-			wantNewVersions:   []string{"v1.1.0", "v1.1.0"},
-			wantLatestCallMap: map[string]int{"github.com/foo": 1},
+			latestVersions:   map[string]string{"github.com/foo": "v1.1.0"},
+			wantUpdates:      2,
+			wantPackageNames: []string{"a", "b"},
+			wantNewVersions:  []string{"v1.1.0", "v1.1.0"},
+			wantLatestCallMap: map[string]int{
+				"github.com/foo":    1,
+				"github.com/foo/v2": 1,
+			},
 		},
 		{
 			name:           "dsx本体が最新版なら非エラースキップ",
@@ -300,11 +304,15 @@ func TestGoUpdater_Check(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			var latestCallsMu sync.Mutex
+
 			latestCalls := make(map[string]int)
 			g := newTestGoUpdater(tt.targets, tt.detected)
 			g.currentVersion = tt.currentVersion
 			g.latestModuleVersion = func(_ context.Context, modulePath string) (string, error) {
+				latestCallsMu.Lock()
 				latestCalls[modulePath]++
+				latestCallsMu.Unlock()
 
 				if tt.latestErr != nil {
 					return "", tt.latestErr

@@ -269,57 +269,69 @@ type resolvedModuleLatest struct {
 	Err         error
 }
 
+type latestCacheEntry struct {
+	done chan struct{}
+	res  latestModuleResult
+}
+
+type verifyCacheEntry struct {
+	done chan struct{}
+	res  verifyPackageResult
+}
+
 type goLookupCache struct {
-	mu      sync.Mutex
-	latest  map[string]latestModuleResult
-	verifed map[string]verifyPackageResult
+	mu       sync.Mutex
+	latest   map[string]*latestCacheEntry
+	verified map[string]*verifyCacheEntry
 }
 
 func newGoLookupCache() *goLookupCache {
 	return &goLookupCache{
-		latest:  make(map[string]latestModuleResult),
-		verifed: make(map[string]verifyPackageResult),
+		latest:   make(map[string]*latestCacheEntry),
+		verified: make(map[string]*verifyCacheEntry),
 	}
 }
 
 func (c *goLookupCache) getLatest(ctx context.Context, g *GoUpdater, modulePath string) latestModuleResult {
 	c.mu.Lock()
-	if res, ok := c.latest[modulePath]; ok {
+	if entry, ok := c.latest[modulePath]; ok {
 		c.mu.Unlock()
+		<-entry.done
 
-		return res
+		return entry.res
 	}
+
+	entry := &latestCacheEntry{done: make(chan struct{})}
+	c.latest[modulePath] = entry
 	c.mu.Unlock()
 
 	version, err := g.getLatestModuleVersion(ctx, modulePath)
-	res := latestModuleResult{Version: version, Err: err}
+	entry.res = latestModuleResult{Version: version, Err: err}
+	close(entry.done)
 
-	c.mu.Lock()
-	c.latest[modulePath] = res
-	c.mu.Unlock()
-
-	return res
+	return entry.res
 }
 
 func (c *goLookupCache) verifyPackage(ctx context.Context, g *GoUpdater, modulePath, packagePath, version string) verifyPackageResult {
 	key := modulePath + "|" + packagePath + "|" + version
 
 	c.mu.Lock()
-	if res, ok := c.verifed[key]; ok {
+	if entry, ok := c.verified[key]; ok {
 		c.mu.Unlock()
+		<-entry.done
 
-		return res
+		return entry.res
 	}
+
+	entry := &verifyCacheEntry{done: make(chan struct{})}
+	c.verified[key] = entry
 	c.mu.Unlock()
 
 	valid, err := g.verifyGoMajorPackage(ctx, modulePath, packagePath, version)
-	res := verifyPackageResult{Valid: valid, Err: err}
+	entry.res = verifyPackageResult{Valid: valid, Err: err}
+	close(entry.done)
 
-	c.mu.Lock()
-	c.verifed[key] = res
-	c.mu.Unlock()
-
-	return res
+	return entry.res
 }
 
 type goBinaryIndex struct {
